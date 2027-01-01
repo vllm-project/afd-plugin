@@ -133,6 +133,7 @@ not the package dependency policy.
 | [`npu/ascend_platform.py`](../../../afd_plugin/compat/patches/npu/ascend_platform.py): `NPUPlatform.check_and_update_config` | Snapshots AFD DBO state, runs upstream normalization, and restores configured `enable_dbo`, `ubatch_size`, and `all2all_backend` in `finally`; non-AFD behavior is unchanged. | Installed through the config facade during AFD NPU normalization and verified again by the worker runtime facade; no version guard. Saves the original on the class and uses a class sentinel. The runtime facade caches success only after the wrapper is installed, so an early missing vLLM-Ascend import remains retryable. | [`test_runtime.py`](../../../tests/unit/compat/test_runtime.py) and [`test_npu_runtime.py`](../../../tests/unit/v1/worker/test_npu_runtime.py). | Remove when vLLM-Ascend recognizes plugin-owned DBO workers or no longer clears these fields. |
 | [`npu/ascend_config.py`](../../../afd_plugin/compat/patches/npu/ascend_config.py): `vllm_ascend.ascend_config.init_ascend_config`, loaded factory aliases, and the AFD DP child entry point | Excludes the AFD namespace from native constructor arguments; preserves KV and retired-option checks before cache hits, typed EPLB resolution, config identity, singleton publication and cache refresh. DP children install the factory before native Ascend initialization. | Installed at NPU registration and rechecked by the config facade. Rebinds loaded aliases including the Mooncake SFA scheduler. The DP entry point is selected only for AFD synchronous Attention or FFN. | [`test_ascend_config_lifecycle.py`](../../../tests/unit/compat/npu/test_ascend_config_lifecycle.py), [`test_ascend_engine_core_binding.py`](../../../tests/unit/compat/npu/test_ascend_engine_core_binding.py). | Remove when Ascend accepts plugin namespaces and loads general plugins before config validation in every DP child. |
 | [`v1/worker/npu/mla_graph.py`](../../../afd_plugin/v1/worker/npu/mla_graph.py): `UpdatableGraph.register_task` and `ModelAclGraphManager._updatable_graph_replay` | Capture tags each native provider with its ubatch ID. Replay supplies live per-ubatch Attention metadata to native task resolution. Ascend owns task handles, events, workspaces, and update order. | Bind the active graph instance during capture and the graph manager instance during replay. Each scope restores the prior method binding on exit. | [`test_npu_mla_graph.py`](../../../tests/unit/v1/worker/test_npu_mla_graph.py) covers equal-shape ubatches and restoration after a replay error. [Lite Graph + DBO E2E](../../../tests/npu/README.md) checks live two-stage replays on each A/F rank. | Remove when native capture and replay accept ubatch IDs and separate per-ubatch metadata. |
+| [`gpu_mrv2_ubatching.py`](../../../afd_plugin/compat/patches/gpu_mrv2_ubatching.py): `vllm.v1.worker.gpu.model_runner.maybe_build_ubatch_runner` and `vllm.v1.worker.gpu.model_runner.dispatch_cg_and_sync_dp` (with internal `sync_cudagraph_and_dp_padding` helper) | Enables DP1 native GPU `UBatchRunner` construction, applies local DP1 DBO threshold and graph-descriptor dispatch, and tightens the DP > 1 microbatched graph guard so a trailing padding-only microbatch falls back to eager. Native `UBatchRunner` owns input slicing, threads, and stage contexts; `CudaGraphManager` owns graph capture, storage, and replay; AFD Attention installs and sends AFD stage metadata separately. Non-AFD callers retain upstream behavior. | Scoped by `use_gpu_mrv2_ubatch_factory` during KV initialization and `use_gpu_mrv2_dbo_dispatch` during one `execute_model` call; both replace only their `model_runner` module binding and restore the original in `finally`. | [`test_gpu_mrv2_ubatching.py`](../../../tests/unit/compat/patches/test_gpu_mrv2_ubatching.py) and [`test_signatures.py`](../../../tests/unit/compat/patches/test_signatures.py). | Remove each seam as its upstream gap closes: DP1 factory when native GPU DBO supports DP1, DP1 descriptor dispatch when native dispatch selects DP1 microbatch descriptors, and the DP > 1 padding guard when upstream rejects padding-only trailing microbatches ([vllm#65128](https://github.com/vllm-project/vllm/pull/65128)). |
 | [`npu/mrv2_ubatching.py`](../../../afd_plugin/compat/patches/npu/mrv2_ubatching.py): native ubatch factory, dispatch, child DP metadata, input slicing, context and stream aliases | Builds `NPUUBatchRunner`, enables Async CAM DBO at DP1, omits Async child DP coordination, applies native truncation to Ascend CPU sequence lengths, preserves model-specific PP slices, and provides NPU stream/failure handling during eager and capture. Native MRV2 owns execution and graph lifecycle. | Scoped to AFD initialization, preparation or execution; every replaced alias is restored in `finally`. The scope temporarily changes module symbols, so it is not an independent concurrent-runner API. | [`test_npu_model_runner_v2.py`](../../../tests/unit/v1/worker/test_npu_model_runner_v2.py), [`test_async_cam_dbo.py`](../../../tests/unit/connectors/npu/async_cam_runtime/test_async_cam_dbo.py), [`test_mrv2_dbo.py`](../../../tests/npu/test_mrv2_dbo.py). | Remove when native vLLM/Ascend supports NPU child builders and streams, optional child DP metadata, DP1 DBO and peer cancellation. |
 
 ## vLLM source backports
@@ -177,6 +178,32 @@ The `mistral5` backport also changes code that other models use:
 - quantized LM heads of draft models, now also allowed with an fp32 head;
 - Pixtral, Mistral 3 and LightOnOCR vision encoders, which gain
   `--mm-encoder-tp-mode data`.
+
+## Temporary CUDA GLM-5.x DBO fix
+
+[`gpu_deepseek_v32_dbo.py`](../../../afd_plugin/compat/patches/gpu_deepseek_v32_dbo.py)
+records the pinned source and removal condition for per-micro-batch DSA top-k
+state. When `index_topk_freq` is configured (for example every four decoder
+layers on GLM-5.3 with `index_topk_freq=4`), GLM-5.x runs its lightning indexer
+on those layers and reuses the result across following layers, while native
+vLLM 0.36.0 holds one shared `topk_indices_buffer` and one `SparseMLAIndexGroup`
+per indexer layer. Because `AFDRemoteMoEMethod.apply()` in
+[`model_executor/ffn/remote.py`](../../../afd_plugin/model_executor/ffn/remote.py)
+yields between send and receive under DBO, the second micro-batch would
+otherwise overwrite top-k indices that the first micro-batch still reads.
+[`deepseek_v32.py`](../../../afd_plugin/model_executor/models/deepseek_v32.py)
+calls `install_per_ubatch_topk_indices` on the Attention role only when
+`parallel_config.use_ubatching` is enabled (decode-only micro-batching); it
+explicitly rejects `HiSparseMLAIndexGroup` (`RuntimeError`). The helper
+attaches per-instance subclasses whose `topk_indices_buffer`,
+`_topk_indices_buffer`, and `index_group` properties resolve by
+`dbo_current_ubatch_id()`; micro-batch 0 and non-ubatched steps keep the native
+objects and native forward code is not copied. Regressions live in
+[`test_gpu_deepseek_v32_dbo.py`](../../../tests/unit/compat/patches/test_gpu_deepseek_v32_dbo.py)
+and
+[`test_deepseek_v32_construction.py`](../../../tests/unit/model_executor/models/test_deepseek_v32_construction.py).
+Remove the module when the pinned vLLM keeps per-micro-batch sparse-index
+state.
 
 ## Temporary CUDA DeepSeek-V4 DBO fixes
 

@@ -28,6 +28,7 @@ rather than restating overlapping matrices or defaults:
 ## Develop
 
 - [Module design and code ownership](design/module/index.md)
+- [Connector package layout](../afd_plugin/connectors/README.md)
 - [Contribution rules](../AGENTS.md) and [test maintenance](UT_MAINTENANCE.md)
 - [Native operator builds](../csrc/README.md)
 - NPU design: [Async FFN runtime](design/npu/async_ffn_runtime.md) and
@@ -38,6 +39,9 @@ rather than restating overlapping matrices or defaults:
 - [Model serving and accuracy E2E](../tests/e2e/README.md), including
   [multi-pod deployments](../tests/e2e/multi_pod/README.md)
 - [GPU connector tests](../tests/gpu/README.md)
-- [NPU runtime and operator tests](../tests/npu/README.md)
-- [Decode-only benchmark](../tools/benchmarks/README.md)
+- [NPU runtime and operator tests](../tests/npu/README.md) and
+  [operator benchmarks](../tests/npu/OPERATOR_BENCHMARKS.md)
+- [Ascend A5 Mega qualification](npu/MEGA_QUALIFICATION.md)
+- Benchmarks: [decode-only](../tools/benchmarks/README.md) and
+  [AgentX](../tools/benchmarks/agentx/README.md)
 - [NPU troubleshooting](npu/TROUBLESHOOTING.md)
