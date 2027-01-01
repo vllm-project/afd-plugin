@@ -32,6 +32,14 @@ Native control without AFD:
   The [original recipes](https://github.com/vllm-project/afd-plugin/pull/761)
   targeted vLLM 0.34.0. These multi-pod layouts have no validation result on
   the current stack.
+- **HiSparse:** Attention role only in the `4a4f_*` recipes, with or without
+  DBO and MTP; the P/D recipes already give Attention a `--kv-transfer-config`
+  for NixlConnector, and vLLM takes one per engine. Pass it through
+  `ATTN_ARGS`, as in this example with an explicit KV cache size.
+
+  ```bash
+  ATTN_ARGS='--kv-cache-memory-bytes=34359738368 --kv-transfer-config={"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":32}}'
+  ```
 
 ## Limitations
 

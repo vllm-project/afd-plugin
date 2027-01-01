@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -21,10 +23,12 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (  # noqa:
     SharedTopkIndicesBuffer,
 )
 from vllm.v1.attention.backends.mla.index_group import (  # noqa: E402
+    HiSparseMLAIndexGroup,
     SparseMLAIndexGroupBuilder,
 )
 
 from afd_plugin.compat.patches import gpu_deepseek_v32_dbo as patch  # noqa: E402
+from afd_plugin.compat.patches import gpu_hisparse_dbo as hisparse_patch  # noqa: E402
 
 NUM_UBATCHES = 2
 MAX_TOKENS = 4
@@ -132,6 +136,39 @@ def test_one_micro_batch_writes_do_not_reach_the_other(monkeypatch):
     # A reusing layer of micro-batch 0 still reads micro-batch 0's indices.
     monkeypatch.setattr(patch, "dbo_current_ubatch_id", lambda: 0)
     assert bool((model.layers[2].impl.topk_indices_buffer == 7).all())
+
+
+def test_hisparse_micro_batches_use_their_rows_of_the_native_state(monkeypatch):
+    """HiSparse index groups own the layers' KV caches and are not copied."""
+    model = _Model()
+    native_buffer = model.topk_indices_buffer
+    hisparse_groups: dict[int, HiSparseMLAIndexGroup] = {}
+    for layer in model.layers:
+        group = layer.impl.index_group
+        if id(group) not in hisparse_groups:
+            hisparse_groups[id(group)] = HiSparseMLAIndexGroup(
+                **{f.name: getattr(group, f.name) for f in fields(group)}
+            )
+        layer.impl.index_group = hisparse_groups[id(group)]
+    native_groups = [layer.impl.index_group for layer in model.layers]
+    physical_rows = native_groups[0].physical_topk_indices
+
+    patch.install_per_ubatch_topk_indices(model, NUM_UBATCHES)
+
+    assert all(view is native_buffer for view in _topk_views(model))
+    # Micro-batch 1 holds the parent batch's tokens from row 2.
+    stage = SimpleNamespace(tokens_start_loc=[2], requests_start_loc=[2])
+    monkeypatch.setattr(hisparse_patch, "dbo_enabled", lambda: True)
+    monkeypatch.setattr(
+        hisparse_patch, "get_afd_metadata_from_forward_context", lambda: stage
+    )
+    for layer in model.layers:
+        for view in (layer.topk_indices_buffer, layer.impl.topk_indices_buffer):
+            assert view.data_ptr() == native_buffer[2:].data_ptr()
+    assert [layer.impl.index_group for layer in model.layers] == native_groups
+    assert native_groups[0].physical_topk_indices.data_ptr() == (
+        physical_rows[2:].data_ptr()
+    )
 
 
 def test_an_unknown_holder_of_the_shared_state_fails_at_install():
