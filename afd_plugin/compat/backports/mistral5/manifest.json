@@ -67,17 +67,22 @@
       "commit": "3b4cf1b9943c8f9d993012ad2136cc765a81d8c0"
     },
     {
-      "file": "0014-vllm-77285.patch",
+      "file": "0014-vllm-77071.patch",
+      "pull_request": "https://github.com/vllm-project/vllm/pull/77071",
+      "commit": "13578d6abb46e50b2a43790f2136ba0be078b8fe"
+    },
+    {
+      "file": "0015-vllm-77285.patch",
       "pull_request": "https://github.com/vllm-project/vllm/pull/77285",
       "commit": "6b9904885c0cde4547f3b005db0d92d92fb9ef41"
     },
     {
-      "file": "0015-vllm-79004.patch",
+      "file": "0016-vllm-79004.patch",
       "pull_request": "https://github.com/vllm-project/vllm/pull/79004",
       "commit": "59bea53bf715bd61667f7d7de1cbc3fafb353021"
     },
     {
-      "file": "0016-vllm-78788.patch",
+      "file": "0017-vllm-78788.patch",
       "pull_request": "https://github.com/vllm-project/vllm/pull/78788",
       "commit": "9d63e1a5c4216c4f4eddfacec29d8f6e174a3b89"
     }
@@ -103,6 +108,10 @@
       "before": "3219119e47b7f94d6b475e61435fd811f2a271770aca9b33ffcc052f7f3b7474",
       "after": "e08bb16a0a06b960298db77b3b918c71ad926fdfc3fd1ea2c8738e748af90cbb"
     },
+    "vllm/cute_utils/_tcgen05.py": {
+      "before": "5d905c4d48099a0ac6f5b3eac2f2120c1786cd8423ff34a06f108a52f52dd4f1",
+      "after": "d33c1e1bd75a8d6b8541346cb0968b64ae74682d58003f6bd9c9687aa80b5c60"
+    },
     "vllm/distributed/device_communicators/flashinfer_all_reduce.py": {
       "before": "442a471fe8c78fe5bec3ee93dd8337e0ee2b7835bba8a84e2240472acf6dfcb6",
       "after": "792fc1a4f68dfffbf8a4a9aa79ea5c6601ae04a1ab2e8d65cada46a7b68f720f"
@@ -110,6 +119,10 @@
     "vllm/model_executor/kernels/linear/cute_dsl/_ll_bf16_splitk.py": {
       "before": "0c3528ad577f50b19cfe77880be29e14dbc53914c8133557c122162cbe06bcfc",
       "after": "f673f79e31bddb803c57c3fb727f33bdb4a157c4c0406cd38ea469cb968bafc1"
+    },
+    "vllm/model_executor/kernels/linear/cute_dsl/gemm_rs_ar.py": {
+      "before": "97c83c5eaabc1ac5ea4fa54e5a275cd407ba49ffe32bb8f3a66eab43acf62c12",
+      "after": "c270222e5e1e8d65212eec4cdf9a07e8080fae5381a5cded4d159b5eda515be0"
     },
     "vllm/model_executor/layers/fused_moe/activation.py": {
       "before": "5ed7e7e81bec056ef46674c956763016eadb7e4f0085412c13c8d90e12c2abdc",
@@ -159,9 +172,25 @@
       "before": "ee555279155b193c1de8f9de9e512311c5d66eef2a1a0ce46d1bbf82f4d843e2",
       "after": "5cb0c4655ae35af39943a4975b4669c67f83a50cbd94e4424d22c0e08a55291a"
     },
+    "vllm/model_executor/layers/fused_moe/router/bf16x3_router_gemm_sm100.py": {
+      "before": "fffe003343ee22158a50bfcdef0c917219ddf0d2995c2c4926b995a2be7a172b",
+      "after": "9dadfb0443f0b4526cf3e34b0a97f3cde63fce34d0af3473859135e00e6b3457"
+    },
     "vllm/model_executor/layers/logits_processor.py": {
       "before": "4bc7741ec90326792f47841c06f476b9d786301cd5cf85aa5ef8f5bc1ade65bc",
       "after": "83fbf3b75fbeec98e7acb9f35808cc567da301af1fefbe24ba42a175d69e6d34"
+    },
+    "vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_h.py": {
+      "before": "f4a48e7c3d0f38cf00f910060c22a60bb0b455f71eebeba6fed1e40d0df5340b",
+      "after": "7a7b939e061021fa734a846681218475cf1131bdf31caa3b4cf0d34f54405829"
+    },
+    "vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_kkt_inv_uw.py": {
+      "before": "1169fc481589e56c149ad9ae32e7a6912ec1a0c1595f339a19a303a586a6343f",
+      "after": "a7c718782de21864059317fbaf0c7a15bba128e79e757d718a46dc114b8a1d5a"
+    },
+    "vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_o.py": {
+      "before": "5c04ee6ef6eb3256426c85a3c78ee16e0f837ae6b926b2d0313876eecd003d86",
+      "after": "705642196f1940c011e496b8200ec2b598edc318fb07105662479b8c6f5bef4a"
     },
     "vllm/model_executor/layers/quantization/__init__.py": {
       "before": "94c605123de23a038392239304d3a2a40db0cb45c03f87a801fcfaa91240386e",
@@ -199,9 +228,25 @@
       "before": "a735d9c7db3a7c31e1e698ed9f8b3ea2c247dead3840af9ba37b1dcb483a8eae",
       "after": "50d07b6b901d0be5eb456b8b143eb24034a09799c432b03bccaf3203c465b2a3"
     },
+    "vllm/models/common/ops/gemm_rs_ar.py": {
+      "before": "bf88541e77cbe828b50400560b488241c7dc25c38b80148b01877665f1dd2973",
+      "after": "9f8adacfa678ddee89dfdd55f8d873c41717147980cf67e3dc5c65b701c87a85"
+    },
+    "vllm/models/ergo/nvidia/specialized_decode/global_attention.py": {
+      "before": "20b17ffdb19ed913411902118af8411bdbe7cbf72f28d1ec41a00f6369e22066",
+      "after": "db0576837f0acde6116a303c3e6705e7b484c3cbbe51c8c2154f987131e65814"
+    },
     "vllm/models/inkling2/nvidia/dspark.py": {
       "before": "4f015dc1efe9d3df9a9d4a1a3143e264d6304c788beb444a563910064e26f7f9",
       "after": "29767eb998875b28ae97f72a051b005a812e5ad8f01a899602c89cf217f864e4"
+    },
+    "vllm/models/minimax_m3/nvidia/ops/dense_gemm1_mxfp8.py": {
+      "before": "8dd921a58bdf255df70e75d45378e41a842cd3d2dc66189205551f4fa0e3fa71",
+      "after": "9c17858f1a5132f3cae971f7a41a0799b7d9130b81867e209d97a321c47888e8"
+    },
+    "vllm/models/minimax_m3/nvidia/ops/qkv_index_fused_epilogue.py": {
+      "before": "07c924dde61201014e44fd9806c47b7c4c4946aa82ccafc8f255f266cae7ef04",
+      "after": "777196037a8c49fce15a48055087ac791fc70618f76a1c49e8b647addc11f714"
     },
     "vllm/models/mistral/common/layer_pattern.py": {
       "before": null,

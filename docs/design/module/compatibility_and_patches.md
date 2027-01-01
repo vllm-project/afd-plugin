@@ -163,7 +163,7 @@ needs a backport applies it as its first step.
 
 | Backport | Upstream changes | Remove when |
 | --- | --- | --- |
-| `mistral5` | Mistral 5: [vllm#75326](https://github.com/vllm-project/vllm/pull/75326), [vllm#75716](https://github.com/vllm-project/vllm/pull/75716), [vllm#75682](https://github.com/vllm-project/vllm/pull/75682), [vllm#75718](https://github.com/vllm-project/vllm/pull/75718), [vllm#76631](https://github.com/vllm-project/vllm/pull/76631), [vllm#76945](https://github.com/vllm-project/vllm/pull/76945), [vllm#76066](https://github.com/vllm-project/vllm/pull/76066), [vllm#76948](https://github.com/vllm-project/vllm/pull/76948), [vllm#76861](https://github.com/vllm-project/vllm/pull/76861), [vllm#71968](https://github.com/vllm-project/vllm/pull/71968), [vllm#75378](https://github.com/vllm-project/vllm/pull/75378), [vllm#74430](https://github.com/vllm-project/vllm/pull/74430), [vllm#76901](https://github.com/vllm-project/vllm/pull/76901), [vllm#77285](https://github.com/vllm-project/vllm/pull/77285), [vllm#79004](https://github.com/vllm-project/vllm/pull/79004), [vllm#78788](https://github.com/vllm-project/vllm/pull/78788) | The pinned vLLM release includes Mistral 5 |
+| `mistral5` | Mistral 5: [vllm#75326](https://github.com/vllm-project/vllm/pull/75326), [vllm#75716](https://github.com/vllm-project/vllm/pull/75716), [vllm#75682](https://github.com/vllm-project/vllm/pull/75682), [vllm#75718](https://github.com/vllm-project/vllm/pull/75718), [vllm#76631](https://github.com/vllm-project/vllm/pull/76631), [vllm#76945](https://github.com/vllm-project/vllm/pull/76945), [vllm#76066](https://github.com/vllm-project/vllm/pull/76066), [vllm#76948](https://github.com/vllm-project/vllm/pull/76948), [vllm#76861](https://github.com/vllm-project/vllm/pull/76861), [vllm#71968](https://github.com/vllm-project/vllm/pull/71968), [vllm#75378](https://github.com/vllm-project/vllm/pull/75378), [vllm#74430](https://github.com/vllm-project/vllm/pull/74430), [vllm#76901](https://github.com/vllm-project/vllm/pull/76901), [vllm#77071](https://github.com/vllm-project/vllm/pull/77071), [vllm#77285](https://github.com/vllm-project/vllm/pull/77285), [vllm#79004](https://github.com/vllm-project/vllm/pull/79004), [vllm#78788](https://github.com/vllm-project/vllm/pull/78788) | The pinned vLLM release includes Mistral 5 |
 
 The `mistral5` backport also changes code that other models use:
 
@@ -172,6 +172,8 @@ The `mistral5` backport also changes code that other models use:
 - tensor-parallel all-reduce through FlashInfer, which now keeps one workspace
   per row size: this prevents corrupted results on NVLink multicast, and each
   extra row size takes 512 MiB per GPU from the KV cache;
+- race fixes in Blackwell CuTe kernels: GEMM with reduce-scatter, the fp32
+  router, GDN prefill, and MiniMax M3 and Ergo kernels;
 - quantized LM heads of draft models, now also allowed with an fp32 head;
 - Pixtral, Mistral 3 and LightOnOCR vision encoders, which gain
   `--mm-encoder-tp-mode data`.
