@@ -46,7 +46,7 @@ verified_platform_refs:
   - "Gemma 4 26B-A4B DeepEP M2N 2A2F E2E paths (eager, graph, graph + DBO, graph + MTP) on the standalone FFN service"
   - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
   - "Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) DeepEP M2N E2E paths on single-node H20-3e at vLLM fc695559 (1A2F eager/graph and 2A2F DP2/TP2 graph on the FFN service)"
-  - "Mistral 5 Nano and Flash DeepEP M2N 2A2F E2E paths on one GB200 node at vLLM 0.36.0 with the mistral5 backport (Nano DP2 eager/graph and TP2 graph, Flash TP2 graph, FFN service)"
+  - "Mistral 5 Nano and Flash DeepEP M2N E2E paths on one GB200 node at vLLM 0.36.0 with the mistral5 backport (Nano 1A2F and 2A2F DP2 eager/graph and 2A2F TP2 graph, Flash 2A2F TP2 graph, FFN service)"
   - "DeepSeek V4 CUDA contract tests and E2E profiles; see docs/support.md for hardware scope"
   - "DeepSeek V4 Ascend Hash-id boundary has focused unit coverage and a historical manual Ascend 950 run"
   - "DeepSeek V4.1: historical A1/F12 W8A8 eager non-layered run in PR #534; current layered path is not hardware-qualified"
@@ -638,10 +638,20 @@ vLLM's NVIDIA Mistral 5 Shortcut Latent MoE architecture for CUDA over DeepEP
 M2N without DBO. vLLM 0.36.0 gets that architecture from the
 [`mistral5` backport](compatibility_and_patches.md#vllm-source-backports). On Attention, `AFDMistral5ForConditionalGeneration` enforces
 text-only `--language-model-only` execution and builds `AFDMistral5ForCausalLM`
-(or `AFDMistral5ForCausalLM` can be used directly for text-only configs). Each
-`AFDMistral5DecoderLayer` replaces `MistralLatentMoE.experts` with weightless
-remote experts via `use_remote_experts_factory()` and keeps SM100 sequence-
-parallel wide residual disabled.
+(or `AFDMistral5ForCausalLM` can be used directly for text-only configs).
+
+The Attention classes are thin subclasses of vLLM's and copy none of its
+methods except the top-k function, which writes the transport's id dtype:
+
+- `AFDMistralLatentMoE` builds weightless remote experts via
+  `use_remote_experts_factory()`. It adds `dispatch`, and its `forward` collects
+  the result.
+- `AFDMistral5DecoderLayer` calls `dispatch`, then vLLM's own `forward`. It
+  passes the dispatched tensor to the MoE block in `block_input[1]`, which vLLM
+  gives only to that block; a unit test checks this.
+- `AFDMistral5Model` and `AFDMistral5ForCausalLM` run vLLM's constructors while
+  the class names in vLLM's module point to AFD's classes. This also keeps the
+  SM100 sequence-parallel wide residual disabled.
 
 Because Mistral 5 routes and down-projects directly from the pre-mixer
 wide-residual shortcut (`block_input[1]`), each MoE decoder layer executes a
@@ -675,8 +685,8 @@ This path is CUDA-only, text-only (`--language-model-only` for multimodal
 checkpoints), and DeepEP M2N only with `compute_gate_on_attention=true`.
 Attention accepts `DP > 1` combined with `TP > 1` even though vLLM sets
 `use_sequence_parallel_moe` automatically for that layout, because
-`AFDMistral5DecoderLayer` splits routed tokens across TP directly via
-`sequence_parallel_chunk` and keeps `sp_residual` disabled. The FFN runs on the
+`AFDMistralLatentMoE` splits routed tokens across TP directly via
+`sequence_parallel_chunk` and `sp_residual` stays disabled. The FFN runs on the
 standalone FFN service only; the GPU worker preflight rejects the `vllm serve`
 FFN Worker before distributed init. It also rejects DBO/ubatching, dense-only
 checkpoints, missing `moe_latent_size`, speculative decoding, LoRA, and NPU

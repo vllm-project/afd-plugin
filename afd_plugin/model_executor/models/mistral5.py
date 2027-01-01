@@ -21,8 +21,10 @@ decoder block indices while skipping all non-expert tensors.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from functools import partial
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -30,11 +32,9 @@ import torch.nn as nn
 from transformers import PreTrainedConfig
 from vllm.config import ModelConfig, VllmConfig
 from vllm.distributed import (
-    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
-    tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers import fused_moe
@@ -47,36 +47,19 @@ from vllm.model_executor.layers.fused_moe.router.custom_routing_router import (
     CustomRoutingRouter,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.vocab_parallel_embedding import (
-    ParallelLMHead,
-    VocabParallelEmbedding,
-)
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
-    PPMissingLayer,
-    make_layers,
-    maybe_prefix,
     sequence_parallel_chunk,
 )
 from vllm.models.mistral.common.layer_pattern import (
-    Mistral5LayerSpec,
     blocks_of_sublayers,
     get_mistral5_layer_specs,
 )
 from vllm.models.mistral.mistral5.nvidia import model as native
 from vllm.models.mistral.mistral5.nvidia import moe as native_moe
-from vllm.models.mistral.mistral5.nvidia.all_reduce_wide_residual import (
-    is_fused_allreduce_wide_residual_enabled,
-    warmup_fused_allreduce_wide_residual,
-)
-from vllm.models.mistral.mistral5.nvidia.gdp import MistralGDPAttention
 from vllm.models.mistral.mistral5.nvidia.wide_residual import (
-    WideRead,
     WideReadResult,
-    WideResidualReadout,
     wide_reads,
 )
 from vllm.platforms import current_platform
@@ -84,19 +67,19 @@ from vllm.triton_utils import triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from afd_plugin.config import DEEPEP_M2N_CONNECTORS, AFDConfig, parse_afd_config
-from afd_plugin.connectors import (
-    AFDForwardContextMetadata,
-    AFDTransferContext,
-    AFDTransferMetadata,
-)
+from afd_plugin.connectors import AFDForwardContextMetadata
 from afd_plugin.connectors.base import AFDRoutedExpertsConnector
-from afd_plugin.forward_context import get_afd_metadata_from_forward_context
 from afd_plugin.model_executor.ffn.experts_shell import (
     AFDFFNExpertsModel,
     FFNExpertsSpec,
 )
 from afd_plugin.model_executor.ffn.remote import (
-    UNROUTED_EXPERT_ID,
+    FACTORY_SWAP_LOCK,
+    _current_afd_metadata,
+    _current_stage_idx,
+    _send_attention_output,
+    _stage_num_tokens,
+    _unroute_tp_padding,
     build_expert,
     use_remote_experts_factory,
 )
@@ -206,18 +189,6 @@ def _is_mapped_routed_expert_weight(mapped_name: str) -> bool:
     return stage == EXPERTS_STAGE and bool(remainder) and remainder[0] == "experts"
 
 
-def _require_afd_metadata() -> AFDForwardContextMetadata:
-    afd_metadata = get_afd_metadata_from_forward_context()
-    if afd_metadata is None:
-        raise RuntimeError("Mistral 5 remote MoE requires AFD forward metadata")
-    return afd_metadata
-
-
-def _stage_total_tokens(afd_metadata: AFDForwardContextMetadata, stage_idx: int) -> int:
-    tokens_lens = afd_metadata.tokens_lens
-    return int(tokens_lens[0] if len(tokens_lens) == 1 else tokens_lens[stage_idx])
-
-
 def _sigmoid_bias_topk_dtype(
     logits: torch.Tensor,
     bias: torch.Tensor,
@@ -307,7 +278,6 @@ def _select_shortcut_topk(
     router_logits: torch.Tensor,
     *,
     afd_metadata: AFDForwardContextMetadata,
-    stage_idx: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select Mistral 5 top-k weights/ids, handling TP padding masks cleanly."""
     tp_size = get_tensor_model_parallel_world_size()
@@ -323,7 +293,7 @@ def _select_shortcut_topk(
             runner, routed_input, router_logits, topk_indices_dtype
         )
 
-    total_tokens = _stage_total_tokens(afd_metadata, stage_idx)
+    total_tokens = _stage_num_tokens(afd_metadata, _current_stage_idx(afd_metadata))
     local_tokens = routed_input.shape[0]
     tp_rank = get_tensor_model_parallel_rank()
     forward_context = get_forward_context()
@@ -351,13 +321,7 @@ def _select_shortcut_topk(
             runner, routed_input, router_logits, topk_indices_dtype
         )
 
-    token_index = tp_rank * local_tokens + torch.arange(
-        local_tokens, device=topk_ids.device
-    )
-    tp_padding = (token_index >= total_tokens).unsqueeze(1)
-    topk_ids = topk_ids.masked_fill(tp_padding, UNROUTED_EXPERT_ID)
-    topk_weights = topk_weights.masked_fill(tp_padding, 0.0)
-    return topk_weights, topk_ids
+    return topk_weights, _unroute_tp_padding(topk_ids, total_tokens)
 
 
 def _shortcut_dispatch_impl(
@@ -366,26 +330,15 @@ def _shortcut_dispatch_impl(
     layer_name: str,
 ) -> None:
     """Route Mistral 5's shortcut logits and dispatch latent rows to FFN."""
-    forward_context = get_forward_context()
-    runner = forward_context.no_compile_layers[layer_name]
-    afd_metadata = _require_afd_metadata()
-    stage_idx = int(getattr(forward_context, "ubatch_idx", afd_metadata.stage_idx))
-    afd_metadata.stage_idx = stage_idx
+    runner = get_forward_context().no_compile_layers[layer_name]
+    afd_metadata = _current_afd_metadata()
     topk_weights, topk_ids = _select_shortcut_topk(
-        runner,
-        routed_input,
-        router_logits,
-        afd_metadata=afd_metadata,
-        stage_idx=stage_idx,
+        runner, routed_input, router_logits, afd_metadata=afd_metadata
     )
-    metadata = AFDTransferMetadata.create_attention_metadata(
+    _send_attention_output(
+        afd_metadata,
+        routed_input,
         layer_idx=runner.layer_id,
-        stage_idx=stage_idx,
-        seq_len=int(routed_input.shape[0]),
-    )
-    afd_metadata.connector.send_attn_output(
-        routed_input,
-        AFDTransferContext(metadata=metadata),
         topk_ids=topk_ids,
         topk_weights=topk_weights,
     )
@@ -412,12 +365,10 @@ def _shortcut_combine_impl(
     or Shared Expert execution.
     """
     del overlap_anchor, layer_name
-    forward_context = get_forward_context()
-    afd_metadata = _require_afd_metadata()
-    stage_idx = int(getattr(forward_context, "ubatch_idx", afd_metadata.stage_idx))
+    afd_metadata = _current_afd_metadata()
     return afd_metadata.connector.recv_ffn_output(
         ref_tensor=routed_input,
-        ubatch_idx=stage_idx,
+        ubatch_idx=_current_stage_idx(afd_metadata),
     )
 
 
@@ -447,56 +398,68 @@ def _register_shortcut_ops() -> None:
         )
 
 
-class AFDMistral5DecoderLayer(native.Mistral5DecoderLayer):
-    """Mistral 5 decoder block with overlapped remote Shortcut Latent MoE."""
+@contextmanager
+def _build_with(module: ModuleType, **replacements: Any) -> Iterator[None]:
+    """Replace names in a vLLM module while the ``with`` block builds an AFD
+    model from it, so vLLM's own constructors build AFD's classes. A lock is
+    held until vLLM's names are restored, also on error.
+    """
+    with FACTORY_SWAP_LOCK:
+        originals = {name: getattr(module, name) for name in replacements}
+        for name, value in replacements.items():
+            setattr(module, name, value)
+        try:
+            yield
+        finally:
+            for name, value in originals.items():
+                setattr(module, name, value)
 
-    # Patch reason: native Mistral5DecoderLayer builds local MXFP4 routed
-    # experts inside MistralLatentMoE.
-    # Patch functionality: swap native_moe.FusedMoEFactory to build weightless
-    # remote experts on the Attention role, register the Shortcut custom ops,
-    # and record Attention TP size for latent slicing/gathering.
+
+class AFDMistralLatentMoE(native_moe.MistralLatentMoE):
+    """Shortcut latent MoE split in two: ``dispatch`` sends the routed experts'
+    input to the FFN before the mixer, ``forward`` collects their output."""
+
+    # Patch reason: the native block allocates local routed experts.
+    # Patch functionality: build weightless remote experts instead, and hold the
+    # fused gate and latent down-projection weight.
     # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
+    # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/moe.py
     # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
-    # Delegation exception: native layer setup stays in super().__init__ while
-    # scoping only the FusedMoEFactory swap to this thread.
+    # Delegation exception: the rest of the block is vLLM's own constructor;
+    # only its FusedMoEFactory call is redirected.
     def __init__(
         self,
         *,
         vllm_config: VllmConfig,
         config: PreTrainedConfig,
-        spec: Mistral5LayerSpec,
-        layer_idx: int,
-        topk_indices_buffer: torch.Tensor | None,
-        fuse_wide_ar: bool,
         prefix: str,
+        reduce_results: bool = True,
+        has_shortcut: bool = True,
+        uses_wide_residual: bool = True,
     ) -> None:
-        # ### PATCH START: build weightless remote routed experts on Attention.
         _register_shortcut_ops()
-        self.tp_size = get_tensor_model_parallel_world_size()
 
-        def remote_experts(**kwargs: Any) -> MoERunner:
-            kwargs.pop("quant_config", None)
+        def remote_experts(**moe_kwargs: Any) -> MoERunner:
+            moe_kwargs.pop("quant_config", None)
             return build_expert(
                 vllm_config,
                 gate=None,
                 model_computes_router_logits=True,
-                **kwargs,
+                **moe_kwargs,
             )
 
         with use_remote_experts_factory(native_moe, remote_experts):
             super().__init__(
                 vllm_config=vllm_config,
                 config=config,
-                spec=spec,
-                layer_idx=layer_idx,
-                topk_indices_buffer=topk_indices_buffer,
-                fuse_wide_ar=fuse_wide_ar,
                 prefix=prefix,
+                reduce_results=reduce_results,
+                has_shortcut=has_shortcut,
+                uses_wide_residual=uses_wide_residual,
             )
+        self.tp_size = get_tensor_model_parallel_world_size()
         self._fused_gate_out_features = 0
         self.register_buffer("_fused_gate_down_weight", None, persistent=False)
-        # ### PATCH END: build weightless remote routed experts on Attention.
 
     def fuse_shortcut_projections(self) -> bool:
         """Fuse ``gate`` and ``routed_expert_down_proj`` into one N-concat weight.
@@ -508,10 +471,8 @@ class AFDMistral5DecoderLayer(native.Mistral5DecoderLayer):
         keeping ``gate`` and ``routed_expert_down_proj`` weights live for
         in-place reloads.
         """
-        if not isinstance(self.mlp, native_moe.MistralLatentMoE):
-            return False
-        gate = self.mlp.gate
-        down_proj = self.mlp.routed_expert_down_proj
+        gate = self.gate
+        down_proj = self.routed_expert_down_proj
         if not (
             isinstance(gate.quant_method, UnquantizedLinearMethod)
             and isinstance(down_proj.quant_method, UnquantizedLinearMethod)
@@ -570,22 +531,82 @@ class AFDMistral5DecoderLayer(native.Mistral5DecoderLayer):
                 router_logits = fused_out[:, :num_experts].to(torch.float32)
                 routed_input = fused_out[:, num_experts:].contiguous()
             return router_logits, routed_input
-        assert isinstance(self.mlp, native_moe.MistralLatentMoE)
-        router_logits, _ = self.mlp.gate(shortcut)
-        routed_input, _ = self.mlp.routed_expert_down_proj(down_proj_input)
+        router_logits, _ = self.gate(shortcut)
+        routed_input, _ = self.routed_expert_down_proj(down_proj_input)
         return router_logits, routed_input
 
-    # Patch reason: native Mistral5DecoderLayer executes MistralLatentMoE
-    # sequentially after Mixer, leaving remote FFN experts idle during Mixer
-    # and Shared Expert execution.
-    # Patch functionality: for MoE blocks, compute router logits and latent
-    # down-projection from block_input[1] and dispatch to FFN *before* Mixer,
-    # run Mixer + Shared Expert on the compute stream, then combine the latent
-    # FFN result and apply routed_expert_norm + routed_expert_up_proj. Supports
-    # Attention TP > 1 via sequence_parallel_chunk + latent all-gather.
+    def dispatch(
+        self,
+        shortcut: torch.Tensor,
+        down_proj_input: torch.Tensor | QuantizedActivation,
+    ) -> torch.Tensor:
+        """Route the shortcut rows, send them to the FFN and return them."""
+        if self.tp_size > 1:
+            same = down_proj_input is shortcut
+            shortcut = sequence_parallel_chunk(shortcut)
+            down_proj_input = (
+                shortcut if same else sequence_parallel_chunk(down_proj_input)
+            )
+        router_logits, routed_input = self._compute_shortcut_projections(
+            shortcut, down_proj_input
+        )
+        torch.ops.vllm.afd_mistral5_shortcut_dispatch(
+            routed_input, router_logits, self.experts.layer_name
+        )
+        return routed_input
+
+    # Patch reason: the native block routes and runs the experts here, after the
+    # mixer.
+    # Patch functionality: ``dispatch`` has already sent the tokens, so run the
+    # shared experts, then collect the FFN's latent output and project it up.
+    # At Attention TP > 1 each rank collects its own token slice, so gather the
+    # slices and drop the padding rows.
+    # Signature: matches upstream. ``router_input`` is the tensor ``dispatch``
+    # returned; ``down_proj_input`` is not read.
+    # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/moe.py
+    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
+    def forward(
+        self,
+        ffn_input: torch.Tensor | QuantizedActivation,
+        router_input: torch.Tensor,
+        down_proj_input: torch.Tensor | QuantizedActivation,
+        *,
+        scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        gather_routed: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # The decoder layer rejects the sequence-parallel residual, the only
+        # caller of these two.
+        assert scatter is None and gather_routed is None
+        # ### PATCH START: collect the remote experts after the shared experts.
+        shared_output = self.shared_experts(ffn_input)
+        routed_latent = torch.ops.vllm.afd_mistral5_shortcut_combine(
+            router_input, shared_output, self.experts.layer_name
+        )
+        if self.tp_size > 1:
+            routed_latent = tensor_model_parallel_all_gather(routed_latent, 0)[
+                : shared_output.shape[0]
+            ]
+        # ### PATCH END: collect the remote experts after the shared experts.
+        routed_output = self.routed_expert_norm(routed_latent)
+        routed_output, _ = self.routed_expert_up_proj(routed_output)
+        return routed_output, shared_output
+
+
+class AFDMistral5DecoderLayer(native.Mistral5DecoderLayer):
+    """vLLM's decoder block, with the routed experts dispatched before the mixer."""
+
+    # Patch reason: the native block runs the MoE after the mixer, which leaves
+    # the FFN idle while the mixer and the shared experts run.
+    # Patch functionality: send the routed experts' input to the FFN first, then
+    # run the native block, whose MoE collects the result. Reject the
+    # sequence-parallel residual, which AFD does not build.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
     # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
+    # Delegation exception: the native block gives ``block_input[1]`` only to
+    # ``mlp``, so it can carry the dispatched tensor there. The unit test
+    # test_native_decoder_layer_gives_the_shortcut_only_to_the_moe_block fails
+    # when vLLM changes that.
     def forward(
         self,
         positions: torch.Tensor,
@@ -594,213 +615,41 @@ class AFDMistral5DecoderLayer(native.Mistral5DecoderLayer):
         *,
         sp_residual: bool = False,
     ) -> tuple[torch.Tensor, tuple[WideReadResult, ...] | None]:
-        # ### PATCH START: reject SM100 SP wide-residual under AFD.
         if sp_residual:
             raise RuntimeError(
                 "AFD Mistral 5 does not support sequence-parallel wide residual"
             )
-        # ### PATCH END: reject SM100 SP wide-residual under AFD.
-        num_tokens = positions.shape[-1]
-        reduce_update = self.fuse_wide_ar
-
-        if block_input is None:
-            _, block_input = wide_reads(residual_streams, self.input_reads())
-
-        # ### PATCH START: dispatch Shortcut routed experts before Mixer.
-        shortcut_routed_input: torch.Tensor | None = None
-        if isinstance(self.mlp, native_moe.MistralLatentMoE):
-            shortcut_opt, down_proj_input = block_input[1]
-            assert shortcut_opt is not None
-            shortcut = shortcut_opt
-            if self.tp_size > 1:
-                shortcut = sequence_parallel_chunk(shortcut)
-                down_proj_input = (
-                    shortcut
-                    if down_proj_input is shortcut_opt
-                    else sequence_parallel_chunk(down_proj_input)
-                )
-            router_logits, shortcut_routed_input = self._compute_shortcut_projections(
-                shortcut, down_proj_input
-            )
-            torch.ops.vllm.afd_mistral5_shortcut_dispatch(
-                shortcut_routed_input,
-                router_logits,
-                self.mlp.experts.layer_name,
-            )
-        # ### PATCH END: dispatch Shortcut routed experts before Mixer.
-
-        normed, linear_input = block_input[0]
-        if isinstance(self.self_attn, MistralGDPAttention):
-            assert normed is not None
-            mixer_output = self.self_attn(
-                positions, normed, qkv_gate_input=linear_input
-            )
-        else:
-            mixer_output = self.self_attn(linear_input, normed_hidden_states=normed)
-
-        connection = self.attention_wide_residual
-        update = mixer_output
-        extra_update: torch.Tensor | None = None
-        if self.mlp is not None:
-            assert self.ffn_wide_residual is not None
-            assert self.post_attention_layernorm is not None
-            ffn_w1 = (
-                self.mlp.shared_experts.w1
-                if isinstance(self.mlp, native_moe.MistralLatentMoE)
-                else self.mlp.w1
-            )
-            ffn_read = WideRead(
-                self.ffn_wide_residual,
-                self.post_attention_layernorm,
-                ffn_w1,
-                store_normed=False,
-            )
-            residual_streams, (ffn_result,) = connection.write_and_read(
-                residual_streams,
-                update,
-                None,
-                (ffn_read,),
-                reduce_update=reduce_update,
-            )
-            ffn_input: torch.Tensor | QuantizedActivation = ffn_result[1]
-            connection = self.ffn_wide_residual
-            if isinstance(self.mlp, native_moe.MistralLatentMoE):
-                # ### PATCH START: overlap Shared Expert, then combine latent output.
-                shared_output = self.mlp.shared_experts(ffn_input)
-                assert shortcut_routed_input is not None
-                routed_latent = torch.ops.vllm.afd_mistral5_shortcut_combine(
-                    shortcut_routed_input,
-                    shared_output,
-                    self.mlp.experts.layer_name,
-                )
-                if self.tp_size > 1:
-                    routed_latent = tensor_model_parallel_all_gather(routed_latent, 0)[
-                        :num_tokens
-                    ]
-                routed_output = self.mlp.routed_expert_norm(routed_latent)
-                routed_output, _ = self.mlp.routed_expert_up_proj(routed_output)
-                # ### PATCH END: overlap Shared Expert, then combine latent output.
-                if reduce_update:
-                    update, extra_update = shared_output, routed_output
-                else:
-                    update, extra_update = routed_output, shared_output
-            else:
-                update = self.mlp(ffn_input)
-
-        if self.next_wide_reads is None:
-            if reduce_update:
-                update = tensor_model_parallel_all_reduce(update)
-            if extra_update is not None:
-                update = update + extra_update
-            return connection.write(residual_streams, update), None
-        return connection.write_and_read(
-            residual_streams,
-            update,
-            extra_update,
-            self.next_wide_reads(),
-            reduce_update=reduce_update,
-        )
+        if isinstance(self.mlp, AFDMistralLatentMoE):
+            if block_input is None:
+                _, block_input = wide_reads(residual_streams, self.input_reads())
+            shortcut, down_proj_input = block_input[1]
+            assert shortcut is not None
+            routed_input = self.mlp.dispatch(shortcut, down_proj_input)
+            block_input = (block_input[0], (routed_input, routed_input))
+        return super().forward(positions, residual_streams, block_input)
 
 
-@native.support_torch_compile
 class AFDMistral5Model(AFDModelHooks, native.Mistral5Model):
-    """Mistral 5 decoder trunk using overlapped AFD Shortcut decoder layers."""
+    """vLLM's decoder trunk, built from AFD decoder blocks."""
 
-    # Patch reason: native Mistral5Model hard-codes Mistral5DecoderLayer and
-    # may enable SM100 sequence-parallel wide residual.
-    # Patch functionality: construct AFDMistral5DecoderLayer for every block
-    # and keep sp_residual disabled while preserving wide-residual write+read
-    # fusion and native forward.
+    # Patch reason: the native trunk names its block classes directly, and
+    # enables the SM100 sequence-parallel residual for some TP layouts.
+    # Patch functionality: build AFD's blocks and leave that residual off,
+    # because AFD splits the routed tokens across TP ranks itself.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
     # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
+    # Delegation exception: a copy of this constructor missed an upstream change
+    # once and broke Attention TP2 on Blackwell, so only the names it builds from
+    # are replaced. Remove when vLLM lets a subclass choose its block classes.
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        nn.Module.__init__(self)
-        config = vllm_config.model_config.hf_text_config
-        self.config = config
-        self.layer_specs = get_mistral5_layer_specs(config)
-        self.num_residual_streams = config.num_residual_streams
-        self.residual_in_fp32 = bool(getattr(config, "residual_in_fp32", False))
-
-        if get_pp_group().is_first_rank:
-            self.embed_tokens = VocabParallelEmbedding(
-                config.vocab_size,
-                config.hidden_size,
-                prefix=maybe_prefix(prefix, "embed_tokens"),
-            )
-        else:
-            self.embed_tokens = PPMissingLayer()
-
-        self.topk_indices_buffer: torch.Tensor | None = None
-        if any(spec.use_sparse for spec in self.layer_specs):
-            max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-            self.topk_indices_buffer = torch.empty(
-                max_tokens,
-                config.index_topk,
-                dtype=torch.int32,
-                device=current_platform.device_type,
-            )
-
-        parallel_config = vllm_config.parallel_config
-        fuse_wide_ar = is_fused_allreduce_wide_residual_enabled(
-            config.hidden_size,
-            tp_size=parallel_config.tensor_parallel_size,
-            dcp_size=parallel_config.decode_context_parallel_size,
-        )
-        if fuse_wide_ar:
-            fuse_wide_ar = warmup_fused_allreduce_wide_residual(
-                hidden_size=config.hidden_size,
-                num_streams=self.num_residual_streams,
-                stream_dtype=torch.float32
-                if self.residual_in_fp32
-                else vllm_config.model_config.dtype,
-                has_mxfp8=getattr(vllm_config.quant_config, "mxfp8_linears", False),
-            )
-
-        # ### PATCH START: construct AFD Shortcut decoder layers.
-        self.start_layer, self.end_layer, self.layers = make_layers(
-            len(self.layer_specs),
-            lambda prefix: AFDMistral5DecoderLayer(
-                vllm_config=vllm_config,
-                config=config,
-                spec=self.layer_specs[int(prefix.rsplit(".", 1)[-1])],
-                layer_idx=int(prefix.rsplit(".", 1)[-1]),
-                topk_indices_buffer=self.topk_indices_buffer,
-                fuse_wide_ar=fuse_wide_ar,
-                prefix=prefix,
-            ),
-            prefix=maybe_prefix(prefix, "layers"),
-        )
-        # ### PATCH END: construct AFD Shortcut decoder layers.
-
-        if get_pp_group().is_last_rank:
-            self.wide_residual_readout = WideResidualReadout(self.num_residual_streams)
-            self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        else:
-            self.wide_residual_readout = PPMissingLayer()
-            self.norm = PPMissingLayer()
-
-        for idx in range(self.start_layer, self.end_layer - 1):
-            cur_layer = cast(AFDMistral5DecoderLayer, self.layers[idx])
-            next_layer = cast(AFDMistral5DecoderLayer, self.layers[idx + 1])
-            cur_layer.next_wide_reads = next_layer.input_reads
-        if get_pp_group().is_last_rank and self.end_layer > self.start_layer:
-            last_layer = cast(AFDMistral5DecoderLayer, self.layers[self.end_layer - 1])
-            last_layer.next_wide_reads = lambda: (
-                WideRead(self.wide_residual_readout, self.norm),
-            )
-
-        # ### PATCH START: keep SM100 SP wide-residual disabled under AFD.
-        self.sp_residual = None
-        # ### PATCH END: keep SM100 SP wide-residual disabled under AFD.
-
-        self.make_empty_intermediate_tensors = (
-            native._make_empty_wide_residual_intermediate_tensors_factory(
-                config.hidden_size,
-                self.num_residual_streams,
-                self.residual_in_fp32,
-            )
-        )
+        with _build_with(
+            native,
+            Mistral5DecoderLayer=AFDMistral5DecoderLayer,
+            MistralLatentMoE=AFDMistralLatentMoE,
+            make_sp_residual=lambda *_: None,
+        ):
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
 
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return tuple(
@@ -811,114 +660,50 @@ class AFDMistral5Model(AFDModelHooks, native.Mistral5Model):
 
     def fuse_shortcut_projections(self) -> int:
         """Fuse gate and latent down-proj weights on every local MoE block."""
-        fused_count = 0
-        for idx in range(self.start_layer, self.end_layer):
-            layer = self.layers[idx]
-            if isinstance(layer, AFDMistral5DecoderLayer) and (
-                layer.fuse_shortcut_projections()
-            ):
-                fused_count += 1
-        return fused_count
+        blocks = (self.layers[idx].mlp for idx in self.get_experts_layer_indices())
+        return sum(
+            isinstance(mlp, AFDMistralLatentMoE) and mlp.fuse_shortcut_projections()
+            for mlp in blocks
+        )
 
 
 class AFDMistral5ForCausalLM(AFDCausalLMHooks, native.Mistral5ForCausalLM):
     """Mistral 5 text CausalLM whose routed experts execute on the FFN role."""
 
-    # Patch reason: native Mistral5ForCausalLM hard-codes Mistral5Model.
-    # Patch functionality: validate the AFD Mistral 5 contract and build
-    # AFDMistral5Model while keeping native logits, state, and metadata logic.
+    # Patch reason: the native model names its trunk class directly.
+    # Patch functionality: check the AFD configuration and build AFD's trunk.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
     # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
+    # Delegation exception: as for AFDMistral5Model.
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        # ### PATCH START: validate AFD Mistral 5 config before construction.
         afd_config = parse_afd_config(vllm_config, validate=False)
         _validate_supported_config(vllm_config, afd_config)
-        # ### PATCH END: validate AFD Mistral 5 config before construction.
-        nn.Module.__init__(self)
-        config = vllm_config.model_config.hf_text_config
-        self.config = config
-        self.quant_config = vllm_config.quant_config
-        # ### PATCH START: construct AFD Mistral 5 model trunk.
-        self.model = AFDMistral5Model(
-            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
-        )
-        # ### PATCH END: construct AFD Mistral 5 model trunk.
-        if get_pp_group().is_last_rank:
-            self.lm_head = ParallelLMHead(
-                config.vocab_size,
-                config.hidden_size,
-                quant_config=self.quant_config,
-                prefix=maybe_prefix(prefix, "lm_head"),
-            )
-            if config.tie_word_embeddings:
-                self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
-            self.logits_processor = LogitsProcessor(
-                config.vocab_size,
-                soft_cap=getattr(config, "softmax_tanh_gating", None),
-            )
-        else:
-            self.lm_head = PPMissingLayer()
-
-        self.make_empty_intermediate_tensors = (
-            self.model.make_empty_intermediate_tensors
-        )
-        self._init_moe_metadata()
-
-    def _map_attention_weight_name(self, raw_name: str) -> str | None:
-        sublayer_blocks = _sublayer_blocks_for_config(self.config)
-        mapped = _map_checkpoint_weight_name(raw_name, sublayer_blocks)
-        if mapped is None or _is_mapped_routed_expert_weight(mapped):
-            return None
-        return mapped
+        with _build_with(native, Mistral5Model=AFDMistral5Model):
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         """Whether vLLM can skip this checkpoint tensor on the Attention role."""
-        return self._map_attention_weight_name(name) is None
-
-    # Patch reason: native _prepare_weights forwards routed-expert weights to
-    # local experts, which hold no parameters on the Attention role.
-    # Patch functionality: drop mapped .mlp.experts.* weights (and vision/MTP
-    # weights) before on-the-fly MXFP8 conversion and AutoWeightsLoader.
-    # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
-    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
-    def _prepare_weights(
-        self, weights: Iterable[tuple[str, torch.Tensor]]
-    ) -> Iterable[tuple[str, torch.Tensor]]:
-        # ### PATCH START: drop routed-expert weights on the Attention role.
-        sublayer_blocks = _sublayer_blocks_for_config(self.config)
-
-        def map_attention_weight(raw_name: str) -> str | None:
-            mapped = _map_checkpoint_weight_name(raw_name, sublayer_blocks)
-            if mapped is None or _is_mapped_routed_expert_weight(mapped):
-                return None
-            return mapped
-
-        return native.prepare_mistral5_weights(
-            self,
-            self.packed_modules_mapping,
-            weights,
-            map_attention_weight,
+        mapped = _map_checkpoint_weight_name(
+            name, _sublayer_blocks_for_config(self.config)
         )
-        # ### PATCH END: drop routed-expert weights on the Attention role.
+        return mapped is None or _is_mapped_routed_expert_weight(mapped)
 
-    # Patch reason: fusing gate and routed_expert_down_proj weights after
-    # checkpoint loading eliminates one shortcut GEMM launch per MoE layer.
-    # Patch functionality: run upstream AutoWeightsLoader load and then fuse
-    # shortcut projections in place on every local MoE decoder layer.
+    # Patch reason: the FFN role owns the routed experts, and vLLM's loader
+    # rejects weights without a parameter.
+    # Patch functionality: skip those weights, load the rest with vLLM's loader,
+    # then fuse the shortcut projections.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM, vllm/models/mistral/mistral5/nvidia/model.py
     # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94 with the mistral5 backport
+    # Delegation exception: name mapping and loading stay in vLLM.
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loader = AutoWeightsLoader(self)
-        loaded = loader.load_weights(
-            self._prepare_weights(weights),
-            mapper=self._packed_weights_mapper(),
+        loaded = super().load_weights(
+            (name, tensor)
+            for name, tensor in weights
+            if not self.is_unused_checkpoint_weight(name)
         )
-        # ### PATCH START: fuse gate + routed_expert_down_proj after loading.
         cast(AFDMistral5Model, self.model).fuse_shortcut_projections()
-        # ### PATCH END: fuse gate + routed_expert_down_proj after loading.
         return loaded
 
 

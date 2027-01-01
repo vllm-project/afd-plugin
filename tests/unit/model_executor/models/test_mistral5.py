@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import create_autospec
 
 import pytest
 
@@ -291,11 +290,12 @@ def cpu_m2n(monkeypatch: pytest.MonkeyPatch) -> None:
     for group in ("_TP", "_PP", "_DP", "_PCP", "_EP"):
         monkeypatch.setattr(parallel_state, group, single_rank)
     monkeypatch.setattr(remote, "current_platform", SimpleNamespace(device_type="cuda"))
-    monkeypatch.setattr(
-        adapter,
-        "current_platform",
-        SimpleNamespace(is_cuda=lambda: True, device_type="cpu"),
-    )
+    for module in (adapter, adapter.native):
+        monkeypatch.setattr(
+            module,
+            "current_platform",
+            SimpleNamespace(is_cuda=lambda: True, device_type="cpu"),
+        )
     # Patch only moe_config_mod's platform reference (not global current_platform)
     # so linear layers keep F.linear on GPU-less hosts while FusedMoEConfig
     # accepts non-gated CLAMPED_RELU2_NO_MUL.
@@ -323,13 +323,12 @@ def cpu_m2n(monkeypatch: pytest.MonkeyPatch) -> None:
                 TritonExperts,
             ),
         )
-    monkeypatch.setattr(adapter, "MistralGDPAttention", _StubGDPAttention)
     monkeypatch.setattr(adapter.native, "MistralGDPAttention", _StubGDPAttention)
     monkeypatch.setattr(
         adapter.native, "MistralSparseMQAAttention", _StubSparseMQAAttention
     )
     monkeypatch.setattr(
-        adapter,
+        adapter.native,
         "is_fused_allreduce_wide_residual_enabled",
         lambda *a, **k: False,
     )
@@ -436,47 +435,6 @@ def test_attention_builds_weightless_remote_experts_and_loads_text_weights(
     assert torch.equal(moe.routed_expert_down_proj.weight, down_w)
 
 
-class _WarmupReachedError(Exception):
-    """Stops a trunk constructor at the fused all-reduce warm-up."""
-
-
-@pytest.mark.parametrize("residual_in_fp32", [False, True])
-@pytest.mark.parametrize("mxfp8_linears", [None, False, True])
-def test_fused_all_reduce_warmup_takes_the_native_arguments(
-    cpu_m2n, monkeypatch, residual_in_fp32, mxfp8_linears
-) -> None:
-    """AFD's copy of the trunk constructor warms up the fused all-reduce + wide
-    residual kernels with the arguments vLLM's own constructor passes.
-
-    Why: the path is on only for SM100 GPUs at TP 2 to 8, so a stale copy of the
-    call breaks Attention TP there and goes unnoticed on every other GPU.
-    """
-    config = _m2n_config("attention", tp_size=2)
-    config.model_config.dtype = torch.bfloat16
-    config.model_config.hf_text_config.residual_in_fp32 = residual_in_fp32
-    config.quant_config = (
-        None if mxfp8_linears is None else SimpleNamespace(mxfp8_linears=mxfp8_linears)
-    )
-    monkeypatch.setattr(adapter.native, "current_platform", adapter.current_platform)
-    native_warmup = adapter.native.warmup_fused_allreduce_wide_residual
-
-    calls = []
-    for module, model_cls in (
-        (adapter.native, adapter.native.Mistral5Model),
-        (adapter, adapter.AFDMistral5Model),
-    ):
-        warmup = create_autospec(native_warmup, side_effect=_WarmupReachedError)
-        monkeypatch.setattr(
-            module, "is_fused_allreduce_wide_residual_enabled", lambda *a, **k: True
-        )
-        monkeypatch.setattr(module, "warmup_fused_allreduce_wide_residual", warmup)
-        with pytest.raises(_WarmupReachedError):
-            _build(model_cls, config)
-        calls.append(warmup.call_args)
-
-    assert calls[1] == calls[0]
-
-
 def test_fused_shortcut_projections_match_unfused_gate_and_down_proj(cpu_m2n) -> None:
     """Fusing gate and routed_expert_down_proj preserves exact numerical output,
     shares backing storage (zero duplicate weight copies), and stays coherent
@@ -503,7 +461,7 @@ def test_fused_shortcut_projections_match_unfused_gate_and_down_proj(cpu_m2n) ->
     assert torch.equal(layer.mlp.gate.weight, gate_w)
     assert torch.equal(layer.mlp.routed_expert_down_proj.weight, down_w)
 
-    fused_logits, fused_latent = layer._compute_shortcut_projections(x, x)
+    fused_logits, fused_latent = layer.mlp._compute_shortcut_projections(x, x)
     assert fused_logits.dtype == torch.float32
     assert fused_latent.is_contiguous()
     assert torch.allclose(fused_logits, ref_logits, atol=1e-5)
@@ -518,7 +476,7 @@ def test_fused_shortcut_projections_match_unfused_gate_and_down_proj(cpu_m2n) ->
             ("layers.4.routed_expert_down_proj.weight", new_down_w),
         ]
     )
-    reloaded_logits, reloaded_latent = layer._compute_shortcut_projections(x, x)
+    reloaded_logits, reloaded_latent = layer.mlp._compute_shortcut_projections(x, x)
     assert torch.allclose(
         reloaded_logits, torch.nn.functional.linear(x, new_gate_w).float(), atol=1e-5
     )
@@ -693,9 +651,10 @@ def test_shortcut_decoder_layer_dispatches_before_mixer_and_combines_after_share
         no_compile_layers={layer.mlp.experts.layer_name: layer.mlp.experts},
         is_padding=None,
     )
-    monkeypatch.setattr(adapter, "get_forward_context", lambda: fake_fc)
+    for module in (adapter, remote):
+        monkeypatch.setattr(module, "get_forward_context", lambda: fake_fc)
     monkeypatch.setattr(
-        adapter, "get_afd_metadata_from_forward_context", lambda: afd_metadata
+        remote, "get_afd_metadata_from_forward_context", lambda: afd_metadata
     )
 
     positions = torch.arange(3, dtype=torch.long)
@@ -729,7 +688,7 @@ def test_shortcut_decoder_layer_dispatches_before_mixer_and_combines_after_share
         ref_mixer,
         None,
         (
-            adapter.WideRead(
+            adapter.native.WideRead(
                 layer.ffn_wide_residual,
                 layer.post_attention_layernorm,
                 layer.mlp.shared_experts.w1,
@@ -744,6 +703,75 @@ def test_shortcut_decoder_layer_dispatches_before_mixer_and_combines_after_share
     )
     ref_out = layer.ffn_wide_residual.write(ref_streams, ref_routed + ref_shared)
     assert torch.allclose(out_streams, ref_out, atol=1e-5)
+
+
+def test_native_decoder_layer_gives_the_shortcut_only_to_the_moe_block(
+    cpu_m2n, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """vLLM's decoder layer passes ``block_input[1]`` to ``mlp`` and reads it
+    nowhere else.
+
+    Why: AFDMistral5DecoderLayer puts the dispatched tensor there and runs this
+    native forward. Any other use would give wrong output without an error.
+    """
+    model = _build(
+        adapter.AFDMistral5ForCausalLM,
+        _m2n_config("attention", hidden_size=HIDDEN_SIZE, latent_size=16),
+    )
+    layer = model.model.layers[2]
+    layer.next_wide_reads = None
+    residual_streams = torch.randn(3, HIDDEN_SIZE * NUM_RESIDUAL_STREAMS)
+    _, block_input = adapter.wide_reads(residual_streams, layer.input_reads())
+    # Not tensors: any computation on them raises.
+    shortcut, down_proj_input = object(), object()
+    received: list[tuple[Any, ...]] = []
+
+    def recorded_moe(ffn_input, *shortcut_args, **kwargs):
+        received.append((*shortcut_args, kwargs))
+        return torch.zeros_like(ffn_input), torch.zeros_like(ffn_input)
+
+    monkeypatch.setattr(layer.mlp, "forward", recorded_moe)
+    adapter.native.Mistral5DecoderLayer.forward(
+        layer,
+        torch.arange(3, dtype=torch.long),
+        residual_streams,
+        (block_input[0], (shortcut, down_proj_input)),
+    )
+
+    assert received == [
+        (shortcut, down_proj_input, {"scatter": None, "gather_routed": None})
+    ]
+
+
+def test_building_an_afd_model_restores_vllm_classes(
+    cpu_m2n, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The names AFD replaces while it builds are vLLM's again afterwards, also
+    when the build fails.
+
+    Why: a leaked name would put AFD blocks into a native Mistral 5 model.
+    """
+    names = (
+        "Mistral5Model",
+        "Mistral5DecoderLayer",
+        "MistralLatentMoE",
+        "make_sp_residual",
+    )
+    native_objects = {name: getattr(adapter.native, name) for name in names}
+    config = _m2n_config("attention")
+    model = _build(adapter.AFDMistral5ForCausalLM, config)
+    assert isinstance(model.model.layers[2].mlp, adapter.AFDMistralLatentMoE)
+    assert {name: getattr(adapter.native, name) for name in names} == native_objects
+
+    def failing_layers(*args, **kwargs):
+        # The replacement is active here.
+        assert adapter.native.MistralLatentMoE is adapter.AFDMistralLatentMoE
+        raise RuntimeError("layer failed")
+
+    monkeypatch.setattr(adapter.native, "make_layers", failing_layers)
+    with pytest.raises(RuntimeError, match="layer failed"):
+        _build(adapter.AFDMistral5ForCausalLM, config)
+    assert {name: getattr(adapter.native, name) for name in names} == native_objects
 
 
 def test_shortcut_dispatch_tp2_slices_padding_mask_and_unroutes_tp_padding(
@@ -770,7 +798,8 @@ def test_shortcut_dispatch_tp2_slices_padding_mask_and_unroutes_tp_padding(
     # local_tokens=3: rank 1 holds global rows [3 (live), 4 (graph-pad), 5 (tp-pad)].
     is_padding = torch.tensor([False, False, False, False, True], dtype=torch.bool)
     fake_fc = SimpleNamespace(no_compile_layers={}, is_padding=is_padding)
-    monkeypatch.setattr(adapter, "get_forward_context", lambda: fake_fc)
+    for module in (adapter, remote):
+        monkeypatch.setattr(module, "get_forward_context", lambda: fake_fc)
     monkeypatch.setattr(
         adapter,
         "get_moe_padding_mask",
@@ -796,7 +825,7 @@ def test_shortcut_dispatch_tp2_slices_padding_mask_and_unroutes_tp_padding(
         model.model.layers[2].mlp.router_biases.zero_()
 
     weights, ids = adapter._select_shortcut_topk(
-        runner, routed_local, router_logits, afd_metadata=afd_metadata, stage_idx=0
+        runner, routed_local, router_logits, afd_metadata=afd_metadata
     )
 
     # Row 0 (global 3): live; rows 1 (global 4) and 2 (global 5): unrouted.
