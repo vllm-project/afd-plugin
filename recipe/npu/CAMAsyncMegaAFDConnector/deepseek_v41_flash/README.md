@@ -25,7 +25,7 @@ common=(
     --limit-mm-per-prompt '{"image":0}'
 )
 afd='{"enable_cpu_binding":false,"enable_flashcomm1":false,"enable_fused_mc2":0,
-      "multistream_dsv4_dsa_overlap":false,"afd":{"role":"ROLE","async":true,
+      "multistream_dsv4_dsa_overlap":false,"afd":{"role":"ROLE","async_dp":true,
       "connector":"CAMAsyncMegaAFDConnector","host":"127.0.0.1","port":12499,
       "num_attention_ranks":4,"num_ffn_ranks":4,"compute_gate_on_attention":true,
       "connector_extra_config":{"attn_ranks_per_dp":2}}}'

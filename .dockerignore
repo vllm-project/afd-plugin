@@ -9,7 +9,5 @@ __pycache__
 *.egg-info
 dist
 build
-_omni_bk
-_omni_bk_clean
 agent-transcripts
 **/.DS_Store

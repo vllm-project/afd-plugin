@@ -68,7 +68,7 @@ if len(set(map(int, ports))) != len(ports):
     sys.exit('API, AFD and role DP RPC ports must be distinct')
 PY
 
-export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export AFD_FORCE_SPAWN_MULTIPROCESSING=1
 export VLLM_PLUGINS=ascend,afd
 export HCCL_IF_IP="$COMM_IP" HCCL_SOCKET_IFNAME="$NIC_NAME"

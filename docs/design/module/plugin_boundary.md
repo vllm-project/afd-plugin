@@ -289,10 +289,10 @@ repeating a checklist.
 
 ## Environment boundary
 
-`afd_plugin.envs` exports a boolean helper for `AFD_FORCE_BALANCED_TOPK_IDS`.
-Profiling and connector diagnostics are read
-by their owning modules. Environment switches do not replace `additional_config["afd"]` as the
-activation or topology channel. See the
+`afd_plugin.envs` exports boolean helpers for `AFD_FORCE_BALANCED_TOPK_IDS` and
+`AFD_ASYNC_MOE_LAYOUT_LOG`. Profiling and connector diagnostics are read by
+their owning modules. Environment switches do not replace
+`additional_config["afd"]` as the activation or topology channel. See the
 [runtime matrix](../../support.md#tested-runtime-matrix) for hardware
 validation scope.
 

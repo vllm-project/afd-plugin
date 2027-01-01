@@ -13,7 +13,7 @@ Recipes are organized by hardware backend, connector, and model:
 - Hardware backend: `gpu` or `npu`.
 - Connector: the exact connector class name, such as
   [`DeepEPM2NAFDConnector`](gpu/DeepEPM2NAFDConnector/README.md),
-  `CAMP2pAFDConnector`, or `CAMAsyncAFDConnector`.
+  `CAMAsyncAFDConnector`, or `CAMAsyncMegaAFDConnector`.
 - Shared GPU helpers: [`gpu/common/`](gpu/common/README.md) (shared colocation
   launcher).
 - Model: the model family or variant in lowercase snake case, such as
@@ -25,7 +25,7 @@ Recipes are organized by hardware backend, connector, and model:
 | --- | --- | --- | --- | --- | --- |
 | GPU (SM90+ for `afdep`/`nixl_afd`; SM80+ for `nccl`) | `DeepEPM2NAFDConnector` | DeepSeek-V2-Lite | Decode | Deployment examples matching the checked-in E2E layouts, plus 2P1A1F prefill/decode disaggregation (recipe only, no E2E case); hardware qualification is separate | [Launch examples](gpu/DeepEPM2NAFDConnector/deepseek_v2_lite/README.md) |
 | GPU (SM90+) | `DeepEPM2NAFDConnector` | Qwen3-30B-A3B | Prefill / decode; decode-only benchmark | 2A2F graph, eager, graph+DBO and eager Attention-TP2 recipes; multi-pod layouts remain configurable through `LAYOUT` | [Graph, eager, DBO](gpu/DeepEPM2NAFDConnector/qwen3_30b_a3b/README.md) |
-| GPU (SM90+) | `DeepEPM2NAFDConnector` | GLM-5.3 (block FP8) | Prefill / decode on several pods | Native prefill with an AFD decode over NIXL, optional MTP, one or two prefill instances | [Multi-pod P/D](gpu/DeepEPM2NAFDConnector/glm_5_3/prefill_decode_disaggregation/README.md) |
+| GPU (SM90+) | `DeepEPM2NAFDConnector` | GLM-5.3 (block FP8) | Prefill / decode on several pods | Native prefill with an AFD decode over NIXL, optional MTP, one or two prefill instances | [Overview](gpu/DeepEPM2NAFDConnector/glm_5_3/README.md), [Multi-pod P/D](gpu/DeepEPM2NAFDConnector/glm_5_3/prefill_decode_disaggregation/README.md) |
 | GPU | none (native vLLM) | GLM-5.3 (block FP8) | Prefill / decode on several pods | Control for the AFD decode recipes, optional MTP | [Multi-pod P/D](gpu/baseline/glm_5_3/prefill_decode_disaggregation/README.md) |
 | GPU (SM90+) | `DeepEPM2NAFDConnector` | DeepSeek-V4-Flash | Prefill / decode | 2A2F eager and graph recipes with the FFN on the standalone FFN service and vLLM's Marlin experts; Attention TP1, no DBO | [Graph, eager](gpu/DeepEPM2NAFDConnector/deepseek_v4_flash/README.md) |
 | GPU (SM90+) | `DeepEPM2NAFDConnector` | DeepSeek-V4.1-Flash | Decode | Text-only 2A4F eager and graph recipes, and graph with DSpark speculative decoding, with the FFN on the standalone FFN service; 6 GPUs of 80 GB | [Eager, graph](gpu/DeepEPM2NAFDConnector/deepseek_v41_flash/README.md) |
