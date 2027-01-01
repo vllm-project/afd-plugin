@@ -13,6 +13,7 @@ Recipes are organized by hardware backend, connector, and model:
 - Hardware backend: `gpu` or `npu`.
 - Connector: the exact connector class name, such as
   [`DeepEPM2NAFDConnector`](gpu/DeepEPM2NAFDConnector/README.md),
+  [`CAMP2pAFDConnector`](npu/CAMP2pAFDConnector/README.md),
   `CAMAsyncAFDConnector`, or `CAMAsyncMegaAFDConnector`.
 - Shared GPU helpers: [`gpu/common/`](gpu/common/README.md) (shared colocation
   launcher).
@@ -30,6 +31,7 @@ Recipes are organized by hardware backend, connector, and model:
 | GPU (SM90+) | `DeepEPM2NAFDConnector` | DeepSeek-V4-Flash | Prefill / decode | 2A2F eager and graph recipes with the FFN on the standalone FFN service and vLLM's Marlin experts; Attention TP1, no DBO | [Graph, eager](gpu/DeepEPM2NAFDConnector/deepseek_v4_flash/README.md) |
 | GPU (SM90+) | `DeepEPM2NAFDConnector` | DeepSeek-V4.1-Flash | Decode | Text-only 2A4F eager and graph recipes, and graph with DSpark speculative decoding, with the FFN on the standalone FFN service; 6 GPUs of 80 GB | [Eager, graph](gpu/DeepEPM2NAFDConnector/deepseek_v41_flash/README.md) |
 | GPU (SM90+) | `DeepEPM2NAFDConnector` | Gemma-4-26B-A4B (text model) | Prefill / decode | 2A2F eager, graph (optionally with MTP) and graph+DBO recipes with the FFN on the standalone FFN service; Attention TP1 | [Graph, eager, DBO, MTP](gpu/DeepEPM2NAFDConnector/gemma4_26b_a4b/README.md) |
+| Ascend NPU | `CAMP2pAFDConnector` | General MoE (`4A2F`) / DeepSeek-V4 (`4A4F`) | Prefill / decode | Single-node `4A2F` graph+DBO template and unverified `4A4F` DeepSeek-V4 TP=1 gate-on-Attention template | [Launch templates](npu/CAMP2pAFDConnector/README.md) |
 | Ascend NPU | `CAMAsyncAFDConnector` | DeepSeek-V4-Flash W4A8/W8A8 DSpark | Separate P / decode, or colocated | Historical vLLM 0.34.0 A3 recipe with layered FFN eager/FULL. No 910C run on the current stack. | [DSpark A/F](npu/CAMAsyncAFDConnector/deepseek_v4_flash/README.md) |
 | Ascend A5 | `CAMAsyncMegaAFDConnector` | Native DeepSeek-V4-Flash MXFP4 | Prefill; multi-token serving smoke | 4A4F eager + DBO, TP1 and TP2/FlashComm1 templates, unverified on the current stack | [Eight-card Mega](npu/CAMAsyncMegaAFDConnector/deepseek_v4_flash/README.md) |
 | Ascend A5 | `CAMAsyncMegaAFDConnector` | DeepSeek-V4.1-Flash MXFP4 | Text-only, eager | Attention DP2/PCP2 with DBO, bounded replay and Engram, FFN EP4. Eight-card template, unverified on the current stack | [Launch both roles](npu/CAMAsyncMegaAFDConnector/deepseek_v41_flash/README.md) |

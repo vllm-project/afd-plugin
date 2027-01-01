@@ -25,7 +25,7 @@ verified_platform_refs:
   - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
 related_issues:
   - "#129"
-last_reviewed: 2026-12-28
+last_reviewed: 2027-01-01
 ---
 
 # AFD module design
@@ -108,8 +108,12 @@ module document without duplicating primary production ownership:
 
 | Document | Supplements | Scope |
 | --- | --- | --- |
+| [CUDA model adapters](../gpu/model_adapters.md) | [Model integration](model_integration.md), [FFN runtime](ffn_runtime.md) | Per-model CUDA role boundaries (GLM-5.x, DeepSeek V4/V4.1, Qwen3/3.5/3.6, Gemma 4) |
+| [GPU FFN service migration baseline](../gpu/ffn_service_migration.md) | [FFN runtime](ffn_runtime.md), [E2E testing](e2e_testing.md) | RFC #641 Phase 0.1 recipe/E2E crosswalk, native baselines, and coverage gaps |
+| [Ascend model adapters](../npu/model_adapters.md) | [Model integration](model_integration.md), [FFN runtime](ffn_runtime.md) | Per-model Ascend NPU role boundaries (DeepSeek V4, DeepSeek V4.1) |
 | [Async FFN runtime](../npu/async_ffn_runtime.md) | [FFN runtime](ffn_runtime.md), [Connector contracts](connector_contracts.md) | MRV2 Async CAM FFN eager/FULL capture, Push/Pull sessions, and shutdown |
 | [Routed CAM operators](../npu/cam_async_routed_ops.md) | [Execution platforms](execution_platforms.md), [Connector contracts](connector_contracts.md) | Ascend 910C routed-only CAM compact protocol and native operator contract |
+| [Layered GMM operators](../npu/layered_gmm_ops.md) | [Execution platforms](execution_platforms.md), [FFN runtime](ffn_runtime.md) | Ascend 910C layered W13/W2 grouped matmul operator ABI and tiling contracts |
 
 ## Document status
 

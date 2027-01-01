@@ -134,29 +134,15 @@ the first two for Attention and the third for FFN.
 
 ### 4. Run
 
-From the repository root, stream output in the foreground. For the GPU
-DeepSeek-V2-Lite gate (`AFD_E2E_BACKEND=gpu`):
+From the repository root, stream output in the foreground.
 
-~~~bash
-python -m pytest -q -s \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[baseline-graph]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-eager-2a2f]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-2a2f]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-eager-dbo-2a2f]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-dbo-2a2f]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-eager-tp2-2a2f]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite_deepep_m2n_nccl[afd-deepep-m2n-nccl-graph-tp2-2a2f]"
-~~~
-
-For the existing NPU DeepSeek gate (`AFD_E2E_BACKEND=npu`):
-
-~~~bash
-python -m pytest -q -s \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[baseline-graph]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-eager-2a2f]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-graph-2a2f]" \
-  "tests/e2e/models/deepseek_v2_lite/test_deepseek_v2_lite.py::test_deepseek_v2_lite[afd-graph-dbo-2a2f]"
-~~~
+For the **GPU DeepSeek-V2-Lite ready/merge gate** (`AFD_E2E_BACKEND=gpu`, 7
+cases) and the **NPU DeepSeek-V2-Lite manual gate** (`AFD_E2E_BACKEND=npu`, 4
+cases), run the canonical `pytest` node-ID commands in
+[PR and merge gates](../../../tests/e2e/README.md#pr-and-merge-gates). The GPU
+node-ID list there is checked automatically against
+`.buildkite/cuda/test-ready.yml` and `.buildkite/cuda/test-merge.yml` by
+`tools/pre_commit/check_docs.py`.
 
 For Qwen3 MoE on GPU, run the native baseline, then the DeepEP M2N cases, which
 need four SM90 or newer GPUs and afdEP-comm:
