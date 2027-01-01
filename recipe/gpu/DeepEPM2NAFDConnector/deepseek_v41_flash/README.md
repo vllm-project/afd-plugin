@@ -82,14 +82,15 @@ drafts
 
 ## Prefill/decode disaggregation
 
-> Not run on GPUs yet: only dry runs and the launcher's unit tests cover this
-> recipe. No test here or in vLLM 0.36.0's NIXL integration tests moves V4.1's
-> KV; vLLM's NIXL accuracy test lists DeepSeek-V4-Flash.
-
 `multipod_8p2a4f_graph.sh` runs a native vLLM prefill and the decode of
 `2a4f_graph_dp2tp1.sh` on 14 GPUs, one role per pod, on the
 [multi-pod launcher](../../common/README.md#multi-pod-prefilldecode). Attention
 takes the KV over NIXL; the FFN holds none.
+
+Run on H100 80 GB with vLLM 0.36.0, over RoCE between two hosts: 176 of 200 GSM8K
+questions (5-shot), against 177 on the native prefill engine alone, correct recall
+from prompts of 107K and 965K tokens, and an uncapped AgentX cell
+(`inferencex-fast`, concurrency 24) without a failed request. No E2E case runs it.
 
 | `ROLE` | Process | GPUs | Port |
 | --- | --- | ---: | ---: |
@@ -125,7 +126,11 @@ complete`, and send requests to port 18305 for the model `deepseek-v4.1-flash`
   V4.1's KV in another format than SM90). Keep the prefill at TP1, as Attention.
 - The prefill holds the Engram tables too, so its pods need the same `/dev/shm`
   and memory as the Attention pod.
-- On hosts with 4 GPUs, run the prefill over two pods (`GPUS_PER_POD=4
+- `MAX_MODEL_LEN=1048576` on both sides serves the model's full context; the KV of
+  such a request fits on 80 GB GPUs.
+- In a pod limited to 4096 processes, set `OMP_NUM_THREADS=1`: the DP8 prefill
+  otherwise fails at startup with `Resource temporarily unavailable`.
+- On hosts with 4 GPUs (not run yet), run the prefill over two pods (`GPUS_PER_POD=4
   PODS_PER_INSTANCE=2`, `POD_INDEX=0` and `1`, `LEADER_HOST=<prefill pod 0>`) and
   the decode over two pods with 3 GPUs each (`LAYOUT=1A2F,1A2F`, `POD_INDEX=0` and
   `1`, `FFN_HEAD_HOST` and `ATTN_HEAD_HOST` both `<afd pod 0>`). The connector
@@ -136,12 +141,11 @@ complete`, and send requests to port 18305 for the model `deepseek-v4.1-flash`
   not set up.
 
 To benchmark it with [AgentX](../../../../tools/benchmarks/agentx/README.md), set
-what differs from that benchmark's GLM-5.3 defaults. 262144 tokens of context
-need the `_256k` traces (run `setup.sh` once with `DATASETS` naming them):
+what differs from that benchmark's GLM-5.3 defaults. The presets' uncapped traces
+need `MAX_MODEL_LEN=1048576` on the prefill and the decode:
 
 ```bash
 PRESET=inferencex-fast CONFIG=tools/benchmarks/agentx/configs/afd-low.env HW=h100 \
-DATASET=semianalysis_cc_traces_weka_062126_256k MAX_CONTEXT_LENGTH=262144 \
 SERVED_MODEL_NAME=deepseek-v4.1-flash MODEL_PREFIX=dsv41flash PRECISION=fp4 \
 SPEC_DECODING=none SERVER_IMAGE=vllm/vllm-openai:v0.36.0 \
 PREFILL_GPUS=8 DECODE_GPUS=6 DECODE_EP=4 \
@@ -150,6 +154,10 @@ URL=http://<proxy pod>:18305 TOKENIZER=/models/DeepSeek-V4.1-Flash \
 METRICS_PREFILL="http://<prefill pod>:18301" METRICS_DECODE="http://<afd pod>:18000" \
     tools/benchmarks/agentx/run_agentx.sh
 ```
+
+At the default 262144 tokens, add
+`DATASET=semianalysis_cc_traces_weka_062126_256k MAX_CONTEXT_LENGTH=262144`, after
+running `setup.sh` once with `DATASETS` naming that dataset.
 
 ## Limitations
 

@@ -6,7 +6,7 @@
 # native vLLM prefill on 8 GPUs (DP8 x TP1) and the 2A4F AFD decode of
 # ../prefill_decode_colocation/2a4f_graph_dp2tp1.sh, one role per pod:
 # ROLE=prefill|afd|proxy. Attention takes the KV over NIXL, the FFN (the
-# standalone FFN service) holds none. Not run on GPUs yet.
+# standalone FFN service) holds none.
 # Settings and running in pods: ../README.md and recipe/gpu/common/README.md
 # shellcheck disable=SC1090,SC2034  # the sourced launchers read these variables
 
