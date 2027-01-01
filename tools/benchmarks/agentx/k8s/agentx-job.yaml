@@ -41,6 +41,7 @@ spec:
           env:
             - {name: AGENTX_STEP, value: "${AGENTX_STEP}"}
             - {name: AFD_REPO, value: "${AFD_REPO}"}
+            - {name: HOME, value: /tmp}  # AgentX needs a writable one; a non-root pod may have none
             - {name: AGENTX_VENV, value: /models/.agentx-venv}
             - {name: HF_HOME, value: /models/.hf_home}
             - {name: TOKENIZER, value: /models/GLM-5.3}  # run only

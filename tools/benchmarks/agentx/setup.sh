@@ -20,7 +20,8 @@
 #   INFERENCEX_DIR       where the InferenceX source goes            ($AGENTX_VENV/inferencex)
 #   HF_HOME              HF cache the runs will read                 (inherited)
 #   ALLOW_DATASET_DRIFT  1 = warn instead of stop on another revision (empty)
-#   VENV_PYTHON          interpreter for the venv, 3.11-3.13         (python3)
+#   VENV_PYTHON          interpreter for the venv, 3.11-3.13         (with uv, any of them; else python3)
+#   UV_PYTHON_INSTALL_DIR  where uv puts an interpreter it downloads ($AGENTX_VENV-python)
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -44,13 +45,20 @@ lock_field() {  # lock_field DATASET FIELD
 #    The install also runs on an existing venv, which brings it to these pins.
 #    PyArrow 27 cannot read the uncapped traces; InferenceX's client excludes it too.
 packages=("agentx-harness==$AGENTX_VERSION" "pyarrow<27")
+#    AgentX needs Python 3.11-3.13: on 3.14, which the vLLM 0.36.0 image has, its
+#    services die at startup. uv does not enforce the upper bound, so the version is
+#    checked here. uv downloads a missing interpreter next to the venv, where every
+#    pod that mounts the volume finds it.
 if command -v uv > /dev/null; then
-    [[ -x $PY ]] || uv venv --python "${VENV_PYTHON:-python3}" "$AGENTX_VENV"
+    export UV_PYTHON_INSTALL_DIR=${UV_PYTHON_INSTALL_DIR:-$AGENTX_VENV-python}
+    [[ -x $PY ]] || uv venv --python "${VENV_PYTHON:->=3.11,<3.14}" "$AGENTX_VENV"
     uv pip install --python "$PY" "${packages[@]}"
 else
     [[ -x $PY ]] || "${VENV_PYTHON:-python3}" -m venv "$AGENTX_VENV"
     "$PY" -m pip install --quiet "${packages[@]}"
 fi
+"$PY" -c 'import sys; sys.exit(not (3, 11) <= sys.version_info[:2] <= (3, 13))' \
+    || die "$AGENTX_VENV has $("$PY" --version), AgentX needs 3.11-3.13; remove it and run setup.sh again (VENV_PYTHON picks the interpreter)"
 installed=$("$PY" -c 'import importlib.metadata as m; print(m.version("agentx-harness"))')
 [[ $installed == "$AGENTX_VERSION" ]] || die "$AGENTX_VENV has agentx-harness $installed, want $AGENTX_VERSION"
 echo "agentx $installed"
