@@ -1,0 +1,103 @@
+--- a/bench.py
++++ b/bench.py
+@@ -83,16 +83,27 @@
+         assert not re.search('507015|aicore (?:error|exception)|out of memory|Segfault encountered',log,re.I),role
+         if role=='da':assert 'External prefix cache hit rate: 100.0%' in log
+     check()
+-    with concurrent.futures.ThreadPoolExecutor(max_workers=25) as pool:
+-        base=now()+0.25
+-        put(R/'formal.start',dict(base=base,date=wall()))
+-        jobs=[]
+-        for i in range(1,26):
+-            due=base+(i-1)/2.6
+-            if due-now()>0.05:time.sleep(max(0,due-now()-0.05))
+-            if (R/'abort').exists() or (R/'exit.json').exists() or any(j.done() and not j.result()['ok'] for j in jobs):break
+-            jobs.append(pool.submit(pair,i,due))
+-        rows=[j.result() for j in jobs]
+-    put(R/'formal.json',rows)
+-    assert len(rows)==25 and all(r['ok'] for r in rows)
++    for number in (1, 2):
++        check()
++        print(wall(), 'formal round', number, flush=True)
++        with concurrent.futures.ThreadPoolExecutor(max_workers=25) as pool:
++            base=now()+0.25
++            put(R/'formal.start',dict(base=base,date=wall()))
++            jobs=[]
++            for i in range(1,26):
++                due=base+(i-1)/2.6
++                if due-now()>0.05:time.sleep(max(0,due-now()-0.05))
++                if (R/'abort').exists() or (R/'exit.json').exists() or any(j.done() and not j.result()['ok'] for j in jobs):break
++                jobs.append(pool.submit(pair,i,due))
++            rows=[j.result() for j in jobs]
++        put(R/'formal.json',rows)
++        assert len(rows)==25 and all(r['ok'] for r in rows)
++        if number == 1:
++            archive = R / 'round1'
++            archive.mkdir()
++            for entry in [*R.glob('req*.json'), R/'formal.json', R/'formal.start']:
++                entry.rename(archive / entry.name)
++            assert len(list(archive.iterdir())) == 52
++        else:
++            assert len({item['da_id'] for item in rows + json.loads((R/'round1/formal.json').read_text()) + [warm]}) == 51
+     (R/'bench.ok').touch()
+--- a/watch.py
++++ b/watch.py
+@@ -35,6 +35,49 @@
+             if not ps or not all(pid_info(p) for p in ps):raise RuntimeError('port occupied '+l[:170])
+             result[port]=ps
+     return result
++# A PA worker may hold mmap_lock for minutes while mapping Engram. Keep an
++# open /proc directory for a PID already authenticated through ABC_RUN_TOKEN.
++# This is only for pre-health NPU samples. Never use it to signal any PID.
++_startup_pins = {}
++def _current_owner(pid, fd):
++    directory = Path('/proc') / str(pid)
++    if not os.path.samestat(os.fstat(fd), os.stat(directory)):
++        return None
++    def field(name):
++        with os.fdopen(os.open(name, os.O_RDONLY, dir_fd=fd)) as f:
++            return f.read()
++    a=field('stat').rsplit(')',1)[1].split()
++    if a[0] == 'Z' or cid not in field('cgroup'):
++        return None
++    inner=int(re.search(r'NSpid:([^\n]+)',field('status'))[1].split()[-1])
++    return a[19],inner
++def _release_pins():
++    for fd,_ in _startup_pins.values():os.close(fd)
++    _startup_pins.clear()
++def _sample_owner(card, pid):
++    if (R/'healthy.json').exists():
++        _release_pins()
++        return pid_info(pid)
++    key=card,pid
++    if key in _startup_pins:
++        fd,owner=_startup_pins[key]
++        try:
++            if owner==_current_owner(pid,fd):return owner
++        except (OSError,ValueError,TypeError,IndexError):pass
++        return None
++    fd=None
++    try:
++        fd=os.open('/proc/'+str(pid),os.O_DIRECTORY | os.O_RDONLY | os.O_CLOEXEC)
++        owner=pid_info(pid)
++        if owner and owner==_current_owner(pid,fd):
++            _startup_pins[key]=(fd,owner)
++            fd=None
++            return owner
++    except (OSError,ValueError,TypeError,IndexError):pass
++    finally:
++        if fd is not None:os.close(fd)
++    return None
++
+ def sample(first=False,last=False):
+     s=out('npu-smi','info')
+     if first or last:(R/('before.npu' if first else 'after.npu')).write_text(s)
+@@ -51,7 +94,7 @@
+             if any(not v.split()[1].startswith('Z') and v.split()[2] != 'sleep' for v in active): raise RuntimeError('concurrent probe is starting')
+     if first and (ps or max(map(int,mem))>5500):raise RuntimeError('non-idle '+str(entry))
+     for card,pid in ps:
+-        if not pid_info(pid) and Path('/proc',str(pid)).exists():raise RuntimeError('foreign NPU owner '+str((card,pid)))
++        if not _sample_owner(card,pid) and Path('/proc',str(pid)).exists():raise RuntimeError('foreign NPU owner '+str((card,pid)))
+     if first or last:print(now(),entry)
+     return ps
+ def stop_owned(pid,x,sig):

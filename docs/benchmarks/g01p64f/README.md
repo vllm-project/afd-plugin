@@ -1,5 +1,7 @@
 # g01p64f | AFD + FULL Graph + MegaFFN
 
+> 这是历史单轮结果。复现旧版请固定 AFD `b3023cce4d4168bd17ded9aa128d4dd657f52886` 和 MegaFFN `4aa9e915209ea90b987b1d4b79c6d9e1c6d087a7`。新版双轮复验见 [vect7 + A6](../vect7-a6/README.md)。
+
 2027-01-01 北京时间，单机 8 张 Ascend 950，DeepSeek-V4.1-Flash 40 层真实权重。PA 双窗、DA Whole FULL、4 个持久化 F Rank。无 DSpark，关闭全部 Profiling。以下为一次正式运行，基线用于后续 40 ms 攻关。
 
 ## 性能与验收
