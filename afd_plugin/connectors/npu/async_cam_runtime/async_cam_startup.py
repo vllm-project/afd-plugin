@@ -72,6 +72,7 @@ class AsyncCAMGraphStartup:
         self._prefix = ""
         self._shared_errors = False
         self.da_window_count: int | None = None
+        self.pa_window_count = 1
 
     def initialize(
         self,
@@ -79,6 +80,7 @@ class AsyncCAMGraphStartup:
         transport_signature: str,
         *,
         da_offer: tuple[int, int] | None = None,
+        pa_offer: tuple[int, int] | None = None,
     ) -> None:
         self._store = store
         if self.world_rank == 0:
@@ -90,6 +92,7 @@ class AsyncCAMGraphStartup:
             self.plan if self.world_rank >= self.attn_size else None,
             transport_signature,
             da_offer,
+            pa_offer,
         )
 
     def _keys(self, stage: str, ranks: range) -> list[str]:
@@ -144,6 +147,7 @@ class AsyncCAMGraphStartup:
         plan: FFNGraphPlan | None,
         transport_signature: str,
         da_offer: tuple[int, int] | None = None,
+        pa_offer: tuple[int, int] | None = None,
     ) -> None:
         assert self._store is not None
         try:
@@ -154,6 +158,7 @@ class AsyncCAMGraphStartup:
                         "transport": transport_signature,
                         "shared_errors": True,
                         "da_offer": da_offer,
+                        "pa_lane_v1": pa_offer,
                         "ffn": asdict(plan) if plan else None,
                     }
                 ),
@@ -212,6 +217,21 @@ class AsyncCAMGraphStartup:
                         "CAM V2 DA sources must agree on their window count"
                     )
                 (self.da_window_count,) = widths
+            # Single PA retains the legacy plan. For dual PA, every rank
+            # (including DA and F) must understand that D2 is now P1.
+            pa_offers = [entry.get("pa_lane_v1") for entry in entries]
+            if any(offer and offer[1] > 1 for offer in pa_offers):
+                if not pa_offer or not da_offer or not pa_offer[0]:
+                    raise ValueError("Dual PA windows require a mixed CAM V2 plan")
+                mask = pa_offer[0]
+                if any(
+                    offer != [mask, 2 if mask & (1 << rank) else 0]
+                    for rank, offer in enumerate(pa_offers)
+                ):
+                    raise ValueError("Peers disagree on the dual PA window protocol")
+                if self.da_window_count not in (1, 2):
+                    raise ValueError("PA window 1 and DA window 2 share one lane")
+                self.pa_window_count = 2
             if self.mode == "full":
                 self.warmup_layer_id = ffn_plan.layer_ids[0]
         except Exception as exc:

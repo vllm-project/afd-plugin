@@ -726,6 +726,178 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
                 receiver.engine = None
         global_te.unregister_buffer()
 
+    def _full_da_release_authorized(self) -> bool:
+        """Require this completed benchmark's mapped worker and isolated runtime."""
+        import json
+        import re
+        from pathlib import Path
+
+        tag = os.environ.get("ABC_RUN_TOKEN", "")
+        if not re.fullmatch(r"g01[a-zA-Z0-9_-]{1,48}", tag):
+            return False
+        runtime = Path(__file__).resolve().parents[4]
+        if (
+            runtime.name != "runtime"
+            or runtime.parent.name != "stop_" + tag
+            or runtime.parents[1].name != "g01"
+        ):
+            return False
+        run = runtime.parents[2] / tag / "run"
+        if (
+            run.resolve() != run
+            or (run / "abort").exists()
+            or (run / "finished").exists()
+            or any(run.glob("afd_abort_*.marker"))
+            or not (
+                (run / "bench.ok").is_file()
+                or (
+                    (run / "debug.ok").is_file()
+                    and (run / "profile.http.ok").is_file()
+                )
+            )
+        ):
+            return False
+        try:
+            workers = json.loads((run / "worker_maps.json").read_bytes())
+            if set(workers) != set(map(str, range(8))):
+                return False
+            mine = [k for k, v in workers.items() if v["ns"] == os.getpid()]
+            if len(mine) != 1 or mine[0] not in ("1", "3"):
+                return False
+            if workers[mine[0]]["role"] != "da":
+                return False
+            # The launcher updates this snapshot as individual services exit.
+            status = run / "exit.json"
+            if status.exists():
+                codes = json.loads(status.read_bytes())
+                if (
+                    set(codes) != {"pa", "da", "ffn"}
+                    or codes["da"] is not None
+                    or any(code not in (None, 0) for code in codes.values())
+                ):
+                    return False
+        except (KeyError, OSError, TypeError, ValueError, AttributeError):
+            return False
+        return True
+
+    def _release_full_da_transfer(self) -> None:
+        """One-shot experiment on idle V4.1 FULL DA, Ascend 7dcdb690 only."""
+        config = self.vllm_config
+        kv = getattr(config, "kv_transfer_config", None)
+        if (
+            not kv
+            or kv.kv_connector != "MooncakeHybridConnector"
+            or kv.kv_role != "kv_consumer"
+            or config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL
+            or not self.afd_config.async_dp
+            or self.afd_config.connector_extra_config.get("cam_v2_pd_role") != "da"
+            or not is_v41_attention(config)
+            or config.model_config.enforce_eager
+        ):
+            return
+
+        import sys
+        import weakref
+
+        def mark(stage: str) -> None:
+            os.write(2, f"AFD_KV_EXIT pid={os.getpid()} stage={stage}\n".encode())
+
+        # Incomplete workload, abort, fatal worker exception or stale
+        # process map: preserve the original shutdown, fail this experiment.
+        if sys.exc_info()[0] is not None or not self._full_da_release_authorized():
+            mark("failed")
+            return
+        # WorkerProc's RPC loop has ended and DBO has joined. Refuse to tear
+        # down a live request or a transport shared with another connector.
+        if (
+            self.req_states.req_id_to_index
+            or self.execute_model_state is not None
+            or getattr(config, "ec_transfer_config", None) is not None
+            or not isinstance(self.kv_connector, ActiveKVConnector)
+        ):
+            raise RuntimeError("DA Hybrid KV teardown requires sole idle owner")
+        worker = cast(
+            "MooncakeConnector", self.kv_connector.kv_connector
+        ).connector_worker
+        if (
+            worker is None
+            or worker.kv_recv_thread is None
+            or worker.kv_send_thread is not None
+        ):
+            raise RuntimeError("Expected a dedicated DA Hybrid receiver")
+        receiver = worker.kv_recv_thread
+        mark("idle")
+
+        # The pinned receiver daemon parks on get(). Its work pool can still
+        # issue the last PA notification after the final queue.task_done().
+        q = receiver.request_queue
+        with q.all_tasks_done:
+            if not q.all_tasks_done.wait_for(
+                lambda: q.unfinished_tasks == 0, timeout=_HYBRID_DRAIN_TIMEOUT_S
+            ):
+                raise TimeoutError("DA Hybrid receiver queue did not drain")
+        receiver.executor.shutdown(wait=True)
+        if (
+            q.unfinished_tasks
+            or not q.empty()
+            or any(receiver.peer_request_queues.values())
+            or receiver.active_peer_request_handlers
+            or receiver.request_task_counts
+            or receiver.finished_request_markers
+            or receiver.task_tracker.reqs_to_process
+        ):
+            raise RuntimeError("DA Hybrid work still pending after pool shutdown")
+        mark("drained")
+        torch.accelerator.synchronize()
+        mark("synced")
+
+        # Keep all registration destinations and the original owners alive
+        # through public unregistration, including any disconnect callbacks.
+        engine = receiver.engine
+        regions = tuple(global_te.registered_buffers)
+        if (
+            engine is None
+            or engine is not worker.engine
+            or engine is not global_te.transfer_engine
+            or not global_te._initialization_attempted
+            or not global_te.is_register_buffer
+            or not regions
+            or len({ptr for ptr, _ in regions}) != len(regions)
+            or any(ptr <= 0 or size <= 0 for ptr, size in regions)
+        ):
+            raise RuntimeError("DA Hybrid registration or engine owner mismatch")
+        watch = weakref.ref(engine)
+        # CPython 3.12: receiver, worker, singleton, local and temporary arg.
+        # Treat another strong owner as a failed isolation experiment.
+        refs = sys.getrefcount(engine)
+        if refs != 5:
+            raise RuntimeError(f"Unexpected DA Hybrid engine reference count {refs}")
+        if not self._full_da_release_authorized():
+            raise RuntimeError("DA Hybrid shutdown authorization changed")
+        global_te.unregister_buffer()
+        mark("unregistered")
+        with global_te.transfer_engine_lock, global_te.register_buffer_lock:
+            if (
+                global_te.is_register_buffer
+                or tuple(global_te.registered_buffers) != regions
+                or engine is not receiver.engine
+                or engine is not worker.engine
+                or engine is not global_te.transfer_engine
+                or sys.getrefcount(engine) != 5
+            ):
+                raise RuntimeError("DA Hybrid state changed during unregister")
+            # Leave Ascend's initialization-attempt latch set. No teardown
+            # retry, engine recreation, hidden native ABI calls or forced exit.
+            receiver.engine = None
+            worker.engine = None
+            global_te.transfer_engine = None
+        mark("before_drop")
+        # Last reference drops outside both locks, before graph/KV disposal.
+        del engine
+        if watch() is not None:
+            raise RuntimeError("DA Hybrid Python engine still alive")
+        mark("python_released")
+
     def _release_model_resources(self) -> None:
         super().shutdown()
         # Keep child inputs and metadata alive until native completion.
@@ -773,7 +945,12 @@ class AFDNPUAttentionModelRunnerV2(AFDMetadataProviderMixin, NPUModelRunnerV2):
                     self._drain_hybrid_kv()
                 self._release_model_resources()
             else:
-                # Other protocols keep the native-first close order.
+                try:
+                    self._release_full_da_transfer()
+                except Exception:
+                    os.write(2, f"AFD_KV_EXIT pid={os.getpid()} stage=failed\n".encode())
+                    raise
+                # Keep the original model-before-CAM close order.
                 try:
                     self._release_model_resources()
                 finally:

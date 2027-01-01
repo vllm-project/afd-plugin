@@ -1,0 +1,181 @@
+import sys,os,json,subprocess,re,time,signal,threading,traceback,urllib.request
+from pathlib import Path
+B=Path(__file__).resolve().parent
+R=B/'run'
+C='@CONTAINER@'
+tag=B.name
+cid='@CID@'
+ports={'ffn':27962,'pa':27960,'da':27961}
+allports=set(ports.values())|{27951,27970,27971,27972,27980,27981,20239}
+def out(*argv):return subprocess.check_output(argv,timeout=15,text=True)
+def obj(p):return json.loads((R/p).read_text())
+def dump(name,x): (R/name).write_text(json.dumps(x,indent=2,ensure_ascii=False))
+def now():return time.strftime('%Y-%m-%d %H:%M:%S')
+def heartbeat():
+    path=R/'heartbeat'
+    if not path.exists():path.touch()
+    t=time.time_ns()
+    os.utime(path,ns=(t,t))
+def pid_info(pid):
+    try:
+        d=Path('/proc')/str(pid)
+        s=(d/'stat').read_text().rsplit(')',1)[1].split()
+        if s[0]=='Z' or cid not in (d/'cgroup').read_text() or ('ABC_RUN_TOKEN='+tag).encode() not in (d/'environ').read_bytes().split(b'\0'):return None
+        return (s[19],int(re.search(r'NSpid:([^\n]+)',(d/'status').read_text())[1].split()[-1]))
+    except (OSError,ValueError,TypeError,IndexError):return None
+def owned():
+    return {int(p.name):x for p in Path('/proc').iterdir() if p.name.isdigit() and (x:=pid_info(p.name))}
+def listen():
+    s=out('ss','-Hlnpt')
+    result={}
+    for l in s.splitlines():
+        port=int(l.split()[3].split(':')[-1])
+        if port in allports:
+            ps=[int(v) for v in re.findall(r'pid=(\d+)',l)]
+            if not ps or not all(pid_info(p) for p in ps):raise RuntimeError('port occupied '+l[:170])
+            result[port]=ps
+    return result
+def sample(first=False,last=False):
+    s=out('npu-smi','info')
+    if first or last:(R/('before.npu' if first else 'after.npu')).write_text(s)
+    mem=re.findall(r'(\d+) *\/ *(?:114688|86016)\s*\|',s)
+    empty={int(v) for v in re.findall(r'No running processes found in NPU (\d+)',s)}
+    ps=[(int(a),int(b)) for a,b in re.findall(r'^\|\s*(\d+)\s*\|\s*(\d+)\s*\|',s,re.M)]
+    entry=dict(ts=time.time(),date=now(),hbm_mib=mem,procs=ps)
+    with open(R/'hbm.jsonl','a') as f:print(json.dumps(entry),file=f)
+    if len(mem)!=8 or empty|{a for a,b in ps}!=set(range(8)):raise RuntimeError('smi format '+s[-600:])
+    if first:
+        # The other runner starts CPU-side long before its first device allocation.
+        if '@GUARD@' in out('docker','ps','--format','{{.Names}}').splitlines():
+            active=out('docker','top','@GUARD@','-eo','pid,stat,comm').splitlines()[1:]
+            if any(not v.split()[1].startswith('Z') and v.split()[2] != 'sleep' for v in active): raise RuntimeError('concurrent probe is starting')
+    if first and (ps or max(map(int,mem))>5500):raise RuntimeError('non-idle '+str(entry))
+    for card,pid in ps:
+        if not pid_info(pid) and Path('/proc',str(pid)).exists():raise RuntimeError('foreign NPU owner '+str((card,pid)))
+    if first or last:print(now(),entry)
+    return ps
+def stop_owned(pid,x,sig):
+    if pid_info(pid)!=x:return
+    try:
+        print(now(),'signal',sig,pid,x)
+        if pid_info(pid)==x:os.kill(pid,sig)
+    except ProcessLookupError:pass
+def cleanup():
+    ids=obj('pids.json') if (R/'pids.json').exists() else {}
+    for roles in (('pa','da'),('ffn',)):
+        ns={ids.get(k) for k in roles}
+        procs={p:x for p,x in owned().items() if x[1] in ns}
+        for p,x in procs.items():stop_owned(p,x,signal.SIGTERM)
+        # A publishes source_quiet and waits for F to stop. Keep A alive during that handshake.
+        if 'ffn' not in roles:
+            heartbeat()
+            time.sleep(1)
+            continue
+        for _ in range(200):
+            heartbeat()
+            if not owned():break
+            time.sleep(1)
+    time.sleep(3)
+    for sig in [signal.SIGTERM]:
+        ps=owned()
+        if not ps:break
+        for p,x in ps.items():stop_owned(p,x,sig)
+        time.sleep(12 if sig==signal.SIGTERM else 3)
+    print(now(),'remaining',owned())
+    try: sample(last=True)
+    except RuntimeError as error: print('post-cleanup status',error)
+    print('final_ports',listen())
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def http(role,path,payload=None):
+    url='http://127.0.0.1:'+str(ports[role])+path
+    data=None if payload is None else json.dumps(payload).encode()
+    req=urllib.request.Request(url,data=data,headers={'Content-Type':'application/json'})
+    with opener.open(req,timeout=420 if data else 4) as resp:
+        return resp.status,resp.read()
+def request():
+    # Verify NPU workers after readiness and before sending the first request.
+    maps={}
+    for card,pid in sample():
+        proc=Path('/proc')/str(pid)
+        info=pid_info(pid)
+        assert info
+        env=dict(x.split('=',1) for x in (proc/'environ').read_bytes().decode(errors='replace').split(chr(0)) if '=' in x)
+        libs=sorted({l.split()[-1] for l in (proc/'maps').read_text().splitlines()
+                     if any(n in l for n in ('/_C_ascend.', 'libafd_async_opapi_v2.so','/libmega.so','/libmk_cam_service_ops.so'))})
+        if not any('/_C_ascend.' in l for l in libs): continue
+        exp=json.loads((B/'experiment.json').read_text())
+        assert all(l.startswith(exp['runtime']+'/') for l in libs if '/_C_ascend.' in l or 'libafd_async_opapi' in l)
+        assert all(l.startswith(exp['mk_work']+'/') for l in libs if '/libmega.so' in l or '/libmk_cam_service_ops.so' in l)
+        role='ffn' if card>=4 else ('pa' if card in [0,2] else 'da')
+        assert env['ASCEND_RT_VISIBLE_DEVICES']==obj('plan.json')['devices'][role]
+        assert all(env.get(k)==v for k,v in exp['role_env'][role].items())
+        assert env['ASCEND_AICPU_PATH']==exp['mk_work']+'/aicpu'
+        assert not any(env.get(k) for k in ('ENABLE_PROFILE','ENABLE_PROFILE_AICORE','AFD_NPU_FFN_PROFILER_ENABLE','AFD_NPU_ATTENTION_PROFILER_ENABLE','MEGA_PROFILE_OUTPUT_DIR'))
+        assert pid_info(pid)==info
+        maps[card]=dict(pid=pid,ns=info[1],role=role,libs=libs)
+    dump('worker_maps.json',maps)
+    assert set(maps)==set(range(8))
+    (R/'client.ready').touch(exist_ok=False)
+    for _ in range(90):
+        if (R/'client.ready').exists():break
+        time.sleep(2)
+    assert (R/'client.ready').exists()
+    assert (B.parent/'p31_bperf1/run/bench.ok').is_file()
+    import bench
+    bench.main(R,listen,ports)
+def guarded_request():
+    try:request()
+    except Exception as ex:
+        if hasattr(ex,'read'): print(ex.read()[:850])
+        traceback.print_exc()
+if __name__=='__main__':
+    assert sys.flags.optimize==0
+    if sys.flags.optimize or B != Path("@ROOT@/work/g01p64f") or tag != "g01p64f" or R.resolve() != Path("@ROOT@/work/g01p64f/run"):
+        raise SystemExit("watcher path or tag mismatch")
+    assert (R/"plan.json").is_file() and (R/"ids.json").is_file() and not (R/"finished").exists()
+    assert out('docker','inspect','-f','{{.Id}} {{.State.Running}}',C).strip()==cid+' true'
+    assert not owned() and not listen()
+    assert not (R/'abort').exists() and not (R/'pids.json').exists()
+    import fcntl
+    lock=(B.parent/'g31'/'host129.lock').open('a')
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    sample(first=True)
+    heartbeat()
+    (R/'started').open('x').close()
+    signal.signal(signal.SIGTERM,lambda *_:sys.exit(1))
+    task=None
+    launch=subprocess.Popen(['docker','exec','-w',str(B),C,'bash','-c','source ./env.sh; exec python3 -B "$P0_HOST_ROOT/launch.py" "$RUN_DIR" "$MODEL" start'],stdout=open(R/'launch.log','x'),stderr=subprocess.STDOUT)
+    try:
+        end=time.monotonic()+1800
+        iteration=0
+        while time.monotonic()<end:
+            sample()
+            listeners=listen()
+            heartbeat()
+            if (R/'exit.json').exists() or launch.poll() is not None or (R/'abort').exists():raise RuntimeError('startup process exited or abort requested')
+            if iteration%10==0:print(now(),'listener owners',listeners)
+            iteration+=1
+            if task and not task.is_alive():
+                print(now(),'client complete',(R/'bench.ok').exists())
+                time.sleep(6)
+                break
+            if task is None and all(p in listeners for p in ports.values()):
+                try:
+                    if all(http(k,'/health')[0]==200 for k in ports):
+                        print(now(),'ALL_HEALTHY',listeners)
+                        dump('healthy.json',listeners)
+                        sample()
+                        task=threading.Thread(target=guarded_request,daemon=True)
+                        task.start()
+                except (OSError,TimeoutError) as exc:print(now(),str(exc)[:120])
+            time.sleep(3)
+        else:raise TimeoutError()
+    except BaseException:
+        traceback.print_exc()
+    finally:
+        print(now(),'cleanup')
+        cleanup()
+        (R/'finished').touch()
+
+    if not (R/"bench.ok").exists() or owned() or listen() or obj("exit.json")!={"pa":0,"da":0,"ffn":0}:
+        raise SystemExit("incomplete run or residual processes")

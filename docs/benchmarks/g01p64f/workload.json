@@ -1,0 +1,1 @@
+{"n":25,"warmup":1,"input":16384,"output":1024,"interval_ms":384.615,"max_concurrency":25,"pa_max_tokens":1,"da_max_tokens":1024,"ignore_eos":true,"temperature":0,"timeout":600,"pa_budget":2048,"da_budget":512}

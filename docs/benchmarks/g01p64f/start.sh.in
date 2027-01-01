@@ -1,0 +1,8 @@
+set -euo pipefail
+cd @ROOT@/work/g01p64f
+cid=@CID@
+[[ $(docker inspect -f '{{.Id}} {{.State.Running}}' @CONTAINER@) == "$cid true" ]]
+docker exec -w "$PWD" -e ASCEND_RT_VISIBLE_DEVICES= -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 "$cid" bash -c 'source ./env.sh; exec python3 -B "$P0_HOST_ROOT/launch.py" "$RUN_DIR" "$MODEL" check' >precheck.log 2>&1
+grep -q CHECK_OK precheck.log
+sha256sum -c sha256sums
+exec python3 -Bu watch.py

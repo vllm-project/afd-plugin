@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euo pipefail
+umask 022
+root=@ROOT@
+work=$root/work/g01/ip64fm/work
+repo=$root/work/g01/ip64fm/mk
+sdk=/usr/local/Ascend/cann-9.3.0
+cd "$work"
+[[ $(pwd -P) == "$work" && $(realpath "$repo") == "$repo" ]]
+for x in home tmp cache logs build output aicpu; do [[ $(realpath -m "$work/$x") == "$work/$x" ]]; done
+mkdir -p home tmp cache logs
+export HOME="$work/home" TMPDIR="$work/tmp" TMP="$work/tmp" TEMP="$work/tmp" XDG_CACHE_HOME="$work/cache"
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 GIT_OPTIONAL_LOCKS=0
+export CCACHE_DIR="$work/cache/ccache" TRITON_CACHE_DIR="$work/cache/triton" TORCH_EXTENSIONS_DIR="$work/cache/torch" ASCEND_CACHE_PATH="$work/cache/ascend" ASCEND_PROCESS_LOG_PATH="$work/logs/ascend"
+export THIRDPARTY_DIR="$work/deps" ENABLE_PRE_DISPATCH=OFF
+[[ $(cat deps/catlass_a5.gitlink) == $(git -C "$repo" ls-tree HEAD 3rdparty/catlass_a5 | awk '{print $3}') ]]
+sha256sum -c deps/catlass_a5.sha256
+git -C "$repo" merge-base --is-ancestor db79220b6 HEAD
+[[ $(git -C "$repo" branch --show-current) == goal/g01p64f ]]
+[[ $(git -C "$repo" rev-parse HEAD^{tree}) == 29dbfe27037d78d37c78b83f40acbdbe17be36f4 ]]
+if env | grep -E '^(PATH|PYTHONPATH|LD_LIBRARY_PATH|CMAKE_PREFIX_PATH)=.*vllm-GF-34.0' >/dev/null; then echo 'Unexpected inherited path' >&2; exit 2; fi
+jobs=${JOBS:-3}
+[[ $jobs =~ ^[1-4]$ ]]
+export JOBS=$jobs
+# build.sh forwards build profile and paths only. Bind A/F geometry on its configure step.
+function cmake(){
+    if [[ $1 == -S ]]; then
+        command cmake "$@" -DMK_CAM_V2_SLOTS:STRING=4 -DMK_CAM_V2_FFN:STRING=4 -DMK_CAM_V2_HIDDEN:STRING=5120 -DMK_CAM_V2_MXFP8:BOOL=OFF
+    else
+        command cmake "$@"
+    fi
+}
+export -f cmake
+date -u
+git -C "$repo" show -s --format='%H %s'
+command cmake --version
+python3 -B --version
+gcc --version | head -1
+"$sdk/tools/hcc/bin/aarch64-target-linux-gnu-g++" -dumpmachine
+"$sdk/tools/bisheng_compiler/bin/ccec" --version | head -3
+head -8 "$sdk/opp/version.info"
+bash "$repo/build.sh" --platform A5 --profile ffn-service --with-cam-v2 --cann "$sdk" --build-dir "$work/build" --output-dir "$work/output" --aicpu-overlay "$work/aicpu" --jobs "$jobs"
+date -u

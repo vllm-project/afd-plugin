@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "kind": "cam_service_private_aicpu_overlay",
+  "cann": "/usr/local/Ascend/cann-9.3.0",
+  "build": "@ROOT@/work/g01/ip64fm/work/build",
+  "overlay": "@ROOT@/work/g01/ip64fm/work/aicpu",
+  "manager": {
+    "source": "@ROOT@/work/g01/ip64fm/work/build/blade/runtime/libaicpu_manager.so",
+    "bytes": 539656,
+    "sha256": "be4fdb952da79ddd507c153fda40e1b5be47167e85e05f0db98b290e6b07c211",
+    "elf_machine": "AArch64"
+  },
+  "package": {
+    "path": "compat/Ascend-aicpu_pk.tar.gz",
+    "sha256": "01533bb2042cda18fb71dc9c6450071ebed5b7ee779b2594925efb7a0cc2b3e4",
+    "member": "aicpu_kernels_device/libaicpu_manager.so",
+    "member_mode": "0755"
+  },
+  "loader_config": {
+    "path": "conf/ascend_package_load.ini",
+    "sha256": "b1dbfaaebf4502a45a490fcea2fbe2806f64d31da99c07d2ab15a709ed07f60e"
+  },
+  "repo": "@ROOT@/work/g01/ip64fm/mk"
+}

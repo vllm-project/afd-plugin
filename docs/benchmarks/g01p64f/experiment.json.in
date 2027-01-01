@@ -1,0 +1,52 @@
+{
+  "variant": [
+    "g01p64f",
+    "40",
+    "formal",
+    "ip64fm",
+    "dual1",
+    "65",
+    "2"
+  ],
+  "tag": "g01p64f",
+  "run_dir": "@ROOT@/work/g01p64f/run",
+  "runtime": "@ROOT@/work/g01/stop_g01p64f/runtime",
+  "mk_repo": "@ROOT@/work/g01/ip64fm/mk",
+  "mk_work": "@ROOT@/work/g01/ip64fm/work",
+  "role_env": {
+    "ffn": {
+      "MK_CAM_GMM_P_MIN_N_GROUP": "4,10",
+      "MK_CAM_GMM_D_MIN_N_GROUP": "3,4",
+      "MK_CAM_D_VECTOR_SPANS": "QS"
+    },
+    "pa": {},
+    "da": {}
+  },
+  "cid": "@CID@",
+  "ids_hash": "0d994e65873f17ee3098db48359d2e41c40ab50b4f0341638e691914c4241984",
+  "workload": "distinct_long_records",
+  "source_commit": "4aa9e915209ea90b987b1d4b79c6d9e1c6d087a7",
+  "stop8": {
+    "base_runtime": "@ROOT@/work/g31/variants/dual1/runtime",
+    "patch_sha": "9e2e56f62476430126b7372f90eda28461396feea89d3ebe50907fb00b83de04",
+    "engine_core_sha": "45fb51372ab477e98732dd274ebc58cd7d2b3310674c9a1a093c4c59e9a7f304"
+  },
+  "release_da": {
+    "patch_sha": "03dacccbd761c4dbe508d8472cc59fe7ec339bab11880a60e889d379891b00e6",
+    "runner_sha": "6238516cc33c25d986f5f82d57118d9a38369871b22b14b492b3733217b3b04c"
+  },
+  "reference": "g31vdwhole",
+  "lib_sha256": {
+    "ascendmk_dp.cpython-312-aarch64-linux-gnu.so": "b0676aeff2f6a9b38a8157061f4bf624b9db9f5787125846f72bda41f84c38f6",
+    "ascendmk_rt.cpython-312-aarch64-linux-gnu.so": "2ac90017dff48fbca582e0ff110679fa924852d651641e42bbece4b8baa928bb",
+    "libbuildGraph.so": "d541f3a8b18e3eb392d1c529fac7c4e4a8c67b3b5e73dd1a0c02bd75ca873174",
+    "libmega.so": "fa35382196a7b7401bcad6eb8b2a15cc5cec9735be3455c39be75b1e2c0de8a0",
+    "libmk_cam_service_ops.so": "b5d9bb264c35f2e7b8976b62bbd947d2cd2c8db845f60cc5ee636bac1ed1745b",
+    "libmk_cam_v2_ops.so": "3ad7e9ac0401a1332743bcfbf479958fc9803ea99f18fd3895594b1c1c07c366",
+    "libmk_system_builder.so": "1a8d989222ec6ba151d07170c5802799296281e6c8274dd5b9c1846b6c960218"
+  },
+  "matrix_slab_rows": {
+    "P": 64,
+    "D": 16
+  }
+}

@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+p=@ROOT@/work/g31/pa/dual1
+[[ "$PWD" == "$p/src" && "$HOME" == "$W/g31"/scratch.*/home && ${AFD_CAM_V2_ONLY:-} == 1 ]]
+[[ "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" ]]
+[[ "$(stat -c %t:%T /dev/davinci0)" == 1:3 ]]
+[[ "$(git -C "$AFD_CAM_V2_DEEPEP_SOURCE" rev-parse HEAD)" == f5ea3045ba7f5c181b10f804f1eabd572db7b431 ]]
+[[ "$(git -C "$W/deps/pinned/vllm" rev-parse HEAD)" == 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca ]]
+[[ "$(git -C "$W/deps/pinned/vllm-ascend" rev-parse HEAD)" == 7dcdb690caf879a17ab07382880d5773f5202e20 ]]
+export AFD_CANN_MX_SRC=$(cat "$W/logs/mx-qualified.txt")
+echo "ASCEND_HOME_PATH=$ASCEND_HOME_PATH AFD_CANN_MX_SRC=$AFD_CANN_MX_SRC"
+case "${1:-all}" in
+  all|v2)
+    bash csrc/npu/build_aclnn.sh "$PWD" ascend950
+    api=afd_plugin/_cann_ops_custom_v2/vendors/afd-plugin-v2/op_api/lib/libafd_async_opapi_v2.so
+    sha256sum "$api"
+    nm -D "$api" | grep -Ei 'aclnnAfdCamV2(CombineRecv|DispatchSend)Graph'
+    echo CAM_V2_PASS
+    ;;
+  pybind) ;;
+  *) exit 2 ;;
+esac
+if [[ ${1:-all} != v2 ]]; then
+  v1="$W/build/v1.RkgI5Dra/afd_plugin/_cann_ops_custom"
+  if [[ ! -d afd_plugin/_cann_ops_custom ]]; then
+    cp -a "$v1" afd_plugin/
+  fi
+  cmp "$v1/vendors/afd-plugin/op_api/lib/libafd_async_opapi.so" afd_plugin/_cann_ops_custom/vendors/afd-plugin/op_api/lib/libafd_async_opapi.so
+  cmake -S csrc/npu/pybind -B cmake-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD" \
+    -DCMAKE_PREFIX_PATH="$(python3 -m pybind11 --cmakedir)" -DPYTHON_EXECUTABLE="$(command -v python3)" \
+    -DAFD_SOC_VERSION=ascend950 -DASCEND_HOME_PATH="$ASCEND_HOME_PATH" -DTORCH_NPU_PATH="$TORCH_NPU_PATH"
+  cmake --build cmake-build -j4
+  cmake --install cmake-build
+  sha256sum afd_plugin/_C_ascend.*.so afd_plugin/_C_afd_async_mega.*.so
+  echo PYBIND_PASS
+fi

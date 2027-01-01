@@ -1,0 +1,148 @@
+import json, os, subprocess, sys, time
+from pathlib import Path
+run_dir = Path(sys.argv[1])
+model = sys.argv[2]
+role_env = {'ffn': {'MK_CAM_GMM_P_MIN_N_GROUP': '4,10', 'MK_CAM_GMM_D_MIN_N_GROUP': '3,4', 'MK_CAM_D_VECTOR_SPANS': 'QS'}, 'pa': {}, 'da': {}}
+if (sys.flags.optimize or sys.argv[3] not in ("check", "start")
+        or Path(__file__).resolve().parent != Path("@ROOT@/work/g01p64f")
+        or run_dir.resolve() != Path("@ROOT@/work/g01p64f/run")
+        or os.environ.get("ABC_RUN_TOKEN") != "g01p64f"
+        or os.environ.get("MEGA_KERNEL_DIR") != "@ROOT@/work/g01/ip64fm/mk"
+        or os.environ.get("MEGA_KERNEL_HOME") != "@ROOT@/work/g01/ip64fm/work/output"):
+    raise SystemExit("experiment path, tag or build mismatch")
+max_seqs = 64
+ports = {"pa": 27960, "da": 27961, "ffn": 27962}
+rpc = {"pa": 27970, "da": 27971, "ffn": 27972}
+kv_ports = {"pa": 27980, "da": 27981}
+devices = {"pa": "0,2", "da": "1,3", "ffn": "4,5,6,7"}
+
+def make_cmd(role):
+    is_a = role != "ffn"
+    dp = 2 if is_a else 4
+    budget = 512 if role == "da" else 2048
+    extra = dict(
+        cam_version="v2", dynamicQuant=0, attention_topology="mixed",
+        num_pa_dps=2, cam_v2_pd_role=role if is_a else "shared_ffn",
+        attn_ranks_per_dp=1, hccl_buffer_size=512,
+        registration_timeout_s=1800, dispatch_dtype="bf16", pa_comm_round_tokens=2048,
+    )
+    if is_a:
+        extra["window_count"] = 2 if role == "da" else 2
+    afd = dict(
+        role="attention" if is_a else "ffn", async_dp=True, connector="CAMAsyncAFDConnector",
+        host="127.0.0.1", port=27951, num_attention_ranks=4, num_ffn_ranks=4,
+        afd_process_group_timeout_s=1800, compute_gate_on_attention=True,
+        ffn_compute_backend="mega_ffn", mega_ffn_execution_mode="persistent",
+        connector_extra_config=extra,
+    )
+    cfg = dict(
+        enable_cpu_binding=True, enable_flashcomm1=False, enable_fused_mc2=0,
+        enable_force_eplb=False, multistream_dsv4_dsa_overlap=False, afd=afd,
+    )
+    cmd = [
+        sys.executable, "-B", "-m", "vllm.entrypoints.cli.main", "serve", model,
+        "--host", "127.0.0.1", "--served-model-name", "dsv41-flash",
+        "--port", str(ports[role]), "--api-server-count", "1", "--shutdown-timeout", "180",
+        "--seed", "1024", "--data-parallel-address", "127.0.0.1",
+        "--data-parallel-rpc-port", str(rpc[role]), "--data-parallel-size", str(dp),
+        "--data-parallel-size-local", str(dp), "--tensor-parallel-size", "1",
+        "--pipeline-parallel-size", "1", "--prefill-context-parallel-size", "1",
+        "--decode-context-parallel-size", "1", "--enable-expert-parallel",
+        "--all2all-backend", "allgather_reducescatter", "--tokenizer-mode", "deepseek_v41",
+        "--quantization", "deepseek_v4_fp8", "--dtype", "bfloat16",
+        "--no-swa-bounded-replay", "--max-model-len", "20480",
+        "--enable-chunked-prefill", "--no-enable-prefix-caching", "--block-size", "128",
+        "--gpu-memory-utilization", "0.75" if role == "pa" else ("0.85" if role == "da" else "0.25"),
+        "--max-num-seqs", str(max_seqs) if is_a else "1",
+        "--max-num-batched-tokens", str(budget),
+        "--limit-mm-per-prompt", json.dumps({"image": 0}, separators=(",", ":")),
+        "--additional-config", json.dumps(cfg, separators=(",", ":")),
+    ]
+    if role == "da":
+        cmd.append("--async-scheduling")
+    else:
+        cmd.append("--no-async-scheduling")
+    if is_a:
+        cmd += ["--engram-config", json.dumps({"dp_shared_memory": True, "cpu_offload": True}, separators=(",", ":"))]
+    if role == "da":
+        cmd += ["--language-model-only", "--enable-dbo", "--ubatch-size", "2", "--dbo-decode-token-threshold", "65",
+                "--compilation-config", json.dumps({"mode": 0, "cudagraph_mode": "FULL", "cudagraph_capture_sizes": [1,2,4,8,16,32,64]}, separators=(",", ":"))]
+    elif role == "pa":
+        cmd += ["--enable-dbo", "--ubatch-size", "2", "--dbo-prefill-token-threshold", "64",
+                *(["--enforce-eager"] if os.environ.get("AFD_DIAG_PA_EAGER") == "1" else
+                  ["--compilation-config", json.dumps({"mode": 0, "cudagraph_mode": "FULL", "cudagraph_capture_sizes": [1,2,4,8,16,32,64,128,256,512,1024,2048]}, separators=(",", ":"))])]
+    else:
+        cmd += ["--no-enable-dbo", "--enforce-eager", "--enable-ep-weight-filter"]
+    if is_a:
+        kv = dict(kv_connector="MooncakeHybridConnector",
+                  kv_role="kv_producer" if role == "pa" else "kv_consumer",
+                  kv_port=kv_ports[role],
+                  kv_connector_extra_config={x: dict(tp_size=1, dp_size=2) for x in ("prefill", "decode")})
+        cmd += ["--kv-transfer-config", json.dumps(kv, separators=(",", ":"))]
+    return cmd
+
+
+commands={r:make_cmd(r) for r in devices}
+plan=dict(commands=commands,devices=devices,exe=sys.executable,pythonpath=os.environ['PYTHONPATH'],vendor=os.environ["AFD_CAM_V2_VENDOR"])
+plan["role_env"] = role_env
+from hashlib import sha256
+from importlib.util import find_spec
+if Path(find_spec("blockrt").origin).resolve() != Path("@ROOT@/work/g01/ip64fm/mk/python/blockrt/__init__.py").resolve():
+    raise SystemExit("unexpected blockrt")
+if Path(find_spec("afd_plugin").origin).resolve() != Path("@ROOT@/work/g01/stop_g01p64f/runtime/afd_plugin/__init__.py").resolve():
+    raise SystemExit("unexpected afd_plugin")
+if "MEGAFFN_GMM1_MIN_N_GROUP" in role_env["ffn"] and sha256(Path("@ROOT@/work/g01/ip64fm/mk/python/blockrt/models/mega_ffn/cam_service.py").read_bytes()).hexdigest() != "d44dd1a13a5c3083ef8893d9dcb6dadce7dd38d3ac05e7107873c4bf9a43cd6f":
+    raise SystemExit("unexpected FFN Python implementation")
+if sys.argv[3]=='check':
+    from importlib.util import find_spec
+    from importlib.metadata import entry_points
+    mods={k:find_spec(k).origin for k in ('vllm','vllm_ascend','afd_plugin','blockrt','torch','safetensors')}
+    plan['origins']=mods
+    print(mods,flush=True)
+    print([str(e) for e in entry_points(group='vllm.general_plugins') if 'afd' in e.name])
+    assert '/runtime/' in mods['afd_plugin'] and '/deps/pinned/' in mods['vllm'] and '/deps/pinned/' in mods['vllm_ascend']
+    assert Path(os.environ["AFD_CAM_V2_OPAPI_LIB_PATH"]).is_file()
+    ids=json.loads(Path('@ROOT@/work/g31/diverse/ids.json').read_bytes())
+    assert all(len(x)==16384 for x in ids) and len({tuple(x[:32]) for x in ids})==26
+    encoded = json.dumps(ids).encode()
+    assert sha256(encoded).hexdigest() == "0d994e65873f17ee3098db48359d2e41c40ab50b4f0341638e691914c4241984"
+    (run_dir/'ids.json').write_bytes(encoded)
+    cfg=json.load(open(model+'/config.json'))
+    assert cfg.get('text_config',cfg)['num_hidden_layers']==40
+    import torch
+    from safetensors import safe_open
+    with safe_open(str(sorted(Path(model).glob("*.safetensors"))[0]),framework='pt',device='cpu') as fd:
+        k=min(fd.keys(),key=lambda n:__import__('math').prod(fd.get_slice(n).get_shape()))
+        print('cpu read',k,fd.get_tensor(k).shape)
+    (run_dir/'plan.json').write_text(json.dumps(plan,indent=2))
+    print('CHECK_OK')
+    sys.exit()
+checked = json.loads((run_dir/'plan.json').read_bytes())
+assert all(checked[k] == v for k, v in plan.items())
+assert sha256((run_dir/'ids.json').read_bytes()).hexdigest() == "0d994e65873f17ee3098db48359d2e41c40ab50b4f0341638e691914c4241984"
+pids={}
+children=[]
+for role in ('ffn','pa','da'):
+    assert not (run_dir/'abort').exists() and time.time()-(run_dir/'heartbeat').stat().st_mtime < 25
+    env=dict(os.environ,ASCEND_RT_VISIBLE_DEVICES=devices[role])
+    env.update(role_env[role])
+    with open(run_dir/(role+'.log'),'x') as out:
+        p=subprocess.Popen(commands[role],env=env,stdout=out,stderr=subprocess.STDOUT,start_new_session=True)
+    children.append(p)
+    pids[role]=p.pid
+    tmp=run_dir/'pids.tmp'
+    tmp.write_text(json.dumps(pids))
+    tmp.rename(run_dir/'pids.json')
+    print('started',role,p.pid,flush=True)
+    time.sleep(3)
+while True:
+    status={r:p.poll() for r,p in zip(pids,children)}
+    if any(x is not None for x in status.values()):
+        print('exit',status,flush=True)
+        (run_dir/'exit.json').write_text(json.dumps(status))
+        if all(x is not None for x in status.values()): break
+    if (run_dir/'abort').exists() or time.time()-(run_dir/'heartbeat').stat().st_mtime>45:
+        for p in children:
+            if p.poll() is None:p.terminate()
+        break
+    time.sleep(3)

@@ -161,7 +161,7 @@ class CamV2A5Session(RegisteredBufferSession):
         self._force_eplb_ids: torch.Tensor | None = None
         if topology.world_rank >= topology.attn_size:
             self.transport_rank += self.source_slots - topology.attn_size
-        self._cam_v2_pending: CamV2Source | None = None
+        self._pa_pending: dict[int, CamV2Source] = {}
         self._attention_step_active = False
         self._attention_failed = False
         self.dispatch_fp8 = True
@@ -173,7 +173,7 @@ class CamV2A5Session(RegisteredBufferSession):
 
     @property
     def has_pending_attention(self) -> bool:
-        return self._cam_v2_pending is not None or bool(self._da_pending)
+        return bool(self._pa_pending or self._da_pending)
 
     def _use_graph_cam_ops(self) -> bool:
         return self._graph_cam_ops
@@ -314,21 +314,29 @@ class CamV2A5Session(RegisteredBufferSession):
     def _bind_da_arenas(
         self, owner, first: dict[str, torch.Tensor], audit: dict
     ) -> None:
-        if audit["window_count"] != self.da_window_count:
-            raise RuntimeError("CAM V2 DA window count does not match the owner")
+        self._da_arenas = self._role_arenas(
+            owner, first, audit, self.da_window_count, "DA"
+        )
+
+    @staticmethod
+    def _role_arenas(
+        owner, first: dict[str, torch.Tensor], audit: dict, count: int, role: str
+    ) -> tuple[dict[str, torch.Tensor], ...]:
+        if audit["window_count"] != count:
+            raise RuntimeError(f"CAM V2 {role} window count does not match the owner")
         stride = audit["window_stride_bytes"]
         windows = [first]
-        for slot in range(1, self.da_window_count):
+        for slot in range(1, count):
             arena = owner.tensors(slot=slot)
             if first["workspace"].data_ptr() != arena["workspace"].data_ptr() or any(
                 arena[field].data_ptr() - first[field].data_ptr() != slot * stride
                 for field in ("control", "return_control", "buffer")
             ):
                 raise RuntimeError(
-                    f"CAM V2 DA window {slot} does not match the owner stride"
+                    f"CAM V2 {role} window {slot} does not match the owner stride"
                 )
             windows.append(arena)
-        self._da_arenas = tuple(windows)
+        return tuple(windows)
 
     def _da_mask(self, physical_mask: int) -> int:
         return sum(
