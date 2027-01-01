@@ -22,9 +22,8 @@ MAX_MODEL_LEN=${MAX_MODEL_LEN:-262144}
 MODEL_ARGS=(--enable-ep-weight-filter --tokenizer-mode deepseek_v41 --language-model-only
             --no-swa-bounded-replay)
 
-# Prefill. Its experts run on Marlin, as the FFN's do.
-ENGINE_ARGS=("${MODEL_ARGS[@]}" --enable-prefix-caching --moe-backend marlin
-             --max-model-len "$MAX_MODEL_LEN")
+# Prefill. vLLM picks the experts kernel here and on the FFN.
+ENGINE_ARGS=("${MODEL_ARGS[@]}" --enable-prefix-caching --max-model-len "$MAX_MODEL_LEN")
 PREFILL_ARGS=(--enforce-eager --max-num-seqs "${MAX_NUM_SEQS_PREFILL:-8}"
               --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS_PREFILL:-8192}"
               --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION_PREFILL:-0.90}")
@@ -36,7 +35,6 @@ MODE=graph CUDAGRAPH_CAPTURE_SIZES=${CUDAGRAPH_CAPTURE_SIZES:-8,16,32,64}   # as
 SERVE_ARGS=("${MODEL_ARGS[@]}" --max-num-seqs "${MAX_NUM_SEQS_ATTN:-64}"
             --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS_DECODE:-4096}"
             --max-model-len "$MAX_MODEL_LEN")
-FFN_ARGS="--moe-backend marlin ${FFN_ARGS:-}"
 # The weights and the Engram tables can outlast vLLM's 600 s front-end wait.
 export VLLM_ENGINE_READY_TIMEOUT_S=${VLLM_ENGINE_READY_TIMEOUT_S:-3600}
 

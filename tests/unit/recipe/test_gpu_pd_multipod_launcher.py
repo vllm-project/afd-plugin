@@ -180,11 +180,12 @@ def test_v41_decode_is_the_2a4f_recipe() -> None:
     decode = commands(V41_PD, ROLE="afd", NIXL_HOST="10.0.0.5")
     recipe = commands(V41_2A4F, POD="AFD_0", SERVE_HOST="0.0.0.0")
 
-    # Only the context length, prefix caching and the P/D flags differ.
+    # Only the context length, prefix caching, the FFN's experts kernel (left to
+    # vLLM) and the P/D flags differ.
     def shared(command: str) -> str:
-        return command.replace("--no-enable-prefix-caching ", "").replace(
-            "--max-model-len 4096 ", "--max-model-len 262144 "
-        )
+        for flag in ("--no-enable-prefix-caching ", "--moe-backend marlin "):
+            command = command.replace(flag, "")
+        return command.replace("--max-model-len 4096 ", "--max-model-len 262144 ")
 
     assert decode["ffn.log"] == shared(recipe["ffn.log"])
     attention, _, pd_flags = decode["attn.log"].partition("--served-model-name ")

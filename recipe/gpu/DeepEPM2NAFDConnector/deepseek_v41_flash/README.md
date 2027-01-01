@@ -93,7 +93,7 @@ takes the KV over NIXL; the FFN holds none.
 
 | `ROLE` | Process | GPUs | Port |
 | --- | --- | ---: | ---: |
-| `prefill` | native `vllm serve`, DP8/TP1, eager, experts on Marlin | 8 | 18301 |
+| `prefill` | native `vllm serve`, DP8/TP1, eager | 8 | 18301 |
 | `afd` | FFN DP4 on GPUs 0-3, Attention DP2 on GPUs 4,5 | 6 | 18000 (Attention) |
 | `proxy` | vLLM's NIXL proxy, the client endpoint | – | 18305 |
 
@@ -104,6 +104,9 @@ takes the KV over NIXL; the FFN holds none.
 | `--max-num-batched-tokens` per DP rank | `MAX_NUM_BATCHED_TOKENS_PREFILL` (8192) | `MAX_NUM_BATCHED_TOKENS_DECODE` (4096) |
 | Mode | eager | graph, `CUDAGRAPH_CAPTURE_SIZES` (8,16,32,64) |
 | Prefix caching | on | on |
+
+vLLM picks the experts kernel of the prefill and of the FFN: the recipe sets no
+`--moe-backend`, unlike the colocation recipes.
 
 ```bash
 R=recipe/gpu/DeepEPM2NAFDConnector/deepseek_v41_flash/prefill_decode_disaggregation/multipod_8p2a4f_graph.sh
