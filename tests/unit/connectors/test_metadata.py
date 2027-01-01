@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+from threading import Event, Thread
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -14,6 +17,7 @@ from afd_plugin.connectors.metadata import (  # noqa: E402
     AFDControlPayload,
     AFDDPMetadata,
     AFDTransferMetadata,
+    CancellableGlooControl,
     RoutedRows,
     decode_control_payload,
     encode_control_payload,
@@ -345,3 +349,81 @@ def test_routed_rows_reject_contradictory_layouts(kwargs, message):
 
     with pytest.raises(ValueError, match=message):
         RoutedRows(**fields, **kwargs)
+
+
+@pytest.mark.skipif(
+    not torch.distributed.is_available(), reason="requires a distributed Store"
+)
+def test_control_receive_preserves_store_failure(monkeypatch):
+    store = torch.distributed.HashStore()
+    channel = CancellableGlooControl(store, 0)
+
+    def fail(*args, **kwargs):
+        raise torch.distributed.DistStoreError("store disconnected")
+
+    monkeypatch.setattr(type(store), "queue_pop", fail)
+    with pytest.raises(torch.distributed.DistStoreError, match="store disconnected"):
+        channel.receive(1, None)
+
+
+def _idle_gloo_peer(rank: int, port: int) -> None:
+    dist = torch.distributed
+    timeout = timedelta(seconds=30)
+    store = dist.TCPStore("127.0.0.1", port, is_master=False, timeout=timeout)
+    dist.init_process_group(
+        "gloo", store=store, rank=rank, world_size=2, timeout=timeout
+    )
+    group = dist.group.WORLD
+    # Shorten only the control Store deadline, leaving Gloo and the peer
+    # alive through a full idle drain interval and the next exchange.
+    control_store = dist.PrefixStore("p2p", store.clone())
+    control_store.set_timeout(timedelta(milliseconds=100))
+    channel = CancellableGlooControl(control_store, rank)
+    payload = AFDControlPayload(
+        dp_metadata_list={}, is_graph_capturing=False, is_warmup=True
+    )
+    try:
+        if rank:
+            channel.send(payload, [0], group)
+            dist.barrier()
+            channel.send(payload, [0], group)
+            # Keep the peer and its Gloo connection alive until cancellation.
+            dist.barrier()
+        else:
+            assert channel.receive(1, group).is_warmup
+            entered = Event()
+            exchanged = Event()
+            closed = Event()
+
+            def receive():
+                entered.set()
+                try:
+                    if channel.receive(1, group).is_warmup:
+                        exchanged.set()
+                    channel.receive(1, group)
+                except AFDControlPlaneClosedError:
+                    closed.set()
+
+            thread = Thread(target=receive, daemon=True)
+            thread.start()
+            assert entered.wait(5)
+            channel.drain()
+            dist.barrier()
+            assert exchanged.wait(5)
+            channel.drain()
+            channel.wake()
+            thread.join(timeout=5)
+            assert not thread.is_alive() and closed.is_set()
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not torch.distributed.is_available() or not torch.distributed.is_gloo_available(),
+    reason="requires a Gloo-enabled PyTorch build",
+)
+def test_idle_gloo_receive_can_resume_and_stop_with_peer_connected():
+    # Reserve the rendezvous port without a race between bind and spawn.
+    store = torch.distributed.TCPStore("127.0.0.1", 0, is_master=True)
+    torch.multiprocessing.spawn(_idle_gloo_peer, args=(store.port,), nprocs=2)

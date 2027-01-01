@@ -60,13 +60,11 @@ aclnnStatus aclnnA2eMxfp8GetWorkspaceSize(
 
 static void SetA2eHcclServerType(aclOpExecutor *executor)
 {
+#ifndef AFD_ARCH_A2
     if (NnopbaseSetHcclServerType) {
-        if (op::GetCurrentPlatformInfo().GetSocVersion() == op::SocVersion::ASCEND910B) {
-            NnopbaseSetHcclServerType(executor, NNOPBASE_HCCL_SERVER_TYPE_AICPU);
-        } else {
-            NnopbaseSetHcclServerType(executor, NNOPBASE_HCCL_SERVER_TYPE_MTE);
-        }
+        NnopbaseSetHcclServerType(executor, NNOPBASE_HCCL_SERVER_TYPE_MTE);
     }
+#endif
 }
 
 aclnnStatus aclnnA2e(

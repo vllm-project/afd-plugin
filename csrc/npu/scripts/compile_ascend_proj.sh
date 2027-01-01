@@ -39,10 +39,10 @@ copy_ops_include() {
 
     # Always copy the shared header directory utils (.h under op_host/op_kernel)
     if [ -d "$src_dir/utils/op_host" ]; then
-        cp -rf "$src_dir/utils/op_host/"* "$dst_dir/op_host/" 2>/dev/null || true
+        cp -Rf "$src_dir/utils/op_host/"* "$dst_dir/op_host/" 2>/dev/null || true
     fi
     if [ -d "$src_dir/utils/op_kernel" ]; then
-        cp -rf "$src_dir/utils/op_kernel/"* "$dst_dir/op_kernel/" 2>/dev/null || true
+        cp -Rf "$src_dir/utils/op_kernel/"* "$dst_dir/op_kernel/" 2>/dev/null || true
     fi
 
     # Copy op_host/op_kernel/op_api of every selected operator
@@ -53,10 +53,10 @@ copy_ops_include() {
             return 1
         fi
         if [ -d "$subdir/op_host" ]; then
-            cp -rf "$subdir/op_host/"* "$dst_dir/op_host/"
+            cp -Rf "$subdir/op_host/"* "$dst_dir/op_host/"
         fi
         if [ -d "$subdir/op_kernel" ]; then
-            cp -rf "$subdir/op_kernel/"* "$dst_dir/op_kernel/"
+            cp -Rf "$subdir/op_kernel/"* "$dst_dir/op_kernel/"
         fi
         local api_dir="$subdir/op_api"
         if [[ ! -d "$api_dir" && "$name" == *_arch35 ]]; then
@@ -64,7 +64,7 @@ copy_ops_include() {
             return 1
         fi
         if [ -d "$api_dir" ]; then
-            cp -rf "$api_dir/"* "$dst_dir/pregen/build_out/autogen/"
+            cp -Rf "$api_dir/"* "$dst_dir/pregen/build_out/autogen/"
         fi
     done
 }
@@ -135,7 +135,7 @@ build_ascend_proj() {
     esac
 
     # Copy cmake_files/cmake (custom build functions replacing the msopgen defaults)
-    cp -rf "${src_path}/ascend_kernels/cmake_files/cmake" "${build_root}/${proj_name}/"
+    cp -Rf "${src_path}/ascend_kernels/cmake_files/cmake" "${build_root}/${proj_name}/"
 
     # Set build_type/vendor_name in CMakePresets.json (after msopgen has run)
     python3 "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/set_conf.py" \
@@ -161,7 +161,7 @@ build_ascend_proj() {
         # The pinned SDK parser adaptation operates on generated Make recipes.
         generator_args=(-G "Unix Makefiles")
     fi
-    cmake -S . -B build_out --preset=default "${generator_args[@]}" -DCMAKE_BUILD_TYPE="$build_type"
+    cmake -S . -B build_out --preset=default "${generator_args[@]}" -DCMAKE_BUILD_TYPE="$build_type" -DASCEND_COMPUTE_UNIT="$soc_version"
 
     # ### PATCH START: build-local SDK format/OPC adaptation from UMDK 7d25107
     # Preserve SDK validation: only add the FP4 weight format to a local copy.

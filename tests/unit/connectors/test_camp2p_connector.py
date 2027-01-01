@@ -334,8 +334,19 @@ def test_camp2p_connector_uses_role_specific_core_num(monkeypatch):
     assert states.aiv_num == 13
 
 
+@pytest.fixture
+def a3_device(monkeypatch):
+    """Isolate generic group setup from the single-session A2 reservation."""
+    utils = SimpleNamespace(
+        AscendDeviceType=SimpleNamespace(A2="A2", A3="A3"),
+        get_ascend_device_type=lambda: "A3",
+    )
+    monkeypatch.setitem(sys.modules, "vllm_ascend.utils", utils)
+
+
 def test_camp2p_init_scopes_fresh_options_to_each_hccl_group(
     monkeypatch,
+    a3_device,
 ):  # long-test: both ubatch communicators need independent native options
     calls = []
 
@@ -469,7 +480,7 @@ def test_camp2p_send_attn_custom_op_receives_all_hccl_names(monkeypatch):
     assert forward_context.cam_afdtransfer_state.batch_size == 3
 
 
-def test_camp2p_init_fails_cleanly_without_ascend_runtime(monkeypatch):
+def test_camp2p_init_fails_cleanly_without_ascend_runtime(monkeypatch, a3_device):
     connector = CAMP2pAFDConnector(
         0,
         0,

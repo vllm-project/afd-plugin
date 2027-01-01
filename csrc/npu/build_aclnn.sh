@@ -8,6 +8,9 @@ ROOT_DIR=$1
 SOC_VERSION=$2
 
 case "$SOC_VERSION" in
+  910b|ascend910b*|Ascend910B*)
+    SOC_ARG="ascend910b"
+    ;;
   910c|ascend910_9392|ascend910_93*)
     SOC_ARG="ascend910_93"
     ;;
@@ -15,7 +18,7 @@ case "$SOC_VERSION" in
     SOC_ARG="ascend950"
     ;;
   *)
-    echo "AFD A2E/E2A custom ACLNN ops are currently built only for Ascend 910C/950; got ${SOC_VERSION}."
+    echo "AFD A2E/E2A custom ACLNN ops are currently built only for Ascend 910B/910C/950; got ${SOC_VERSION}."
     exit 0
     ;;
 esac

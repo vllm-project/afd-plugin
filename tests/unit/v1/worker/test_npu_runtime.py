@@ -971,3 +971,64 @@ def test_npu_attention_runner_load_model_initializes_connector_after_weights(
 
     assert events == ["model_load", "connector_init"]
     assert connector.is_initialized is True
+
+
+def test_a2_continued_traffic_keeps_receiver_and_windows_live():
+    _require_npu_runtime()
+    worker = _new_ffn_worker()
+    worker._ffn_shutdown_event = threading.Event()
+
+    def active():
+        raise RuntimeError("CAMP2P control traffic is active; retain resources")
+
+    worker.model_runner = SimpleNamespace(
+        connector=SimpleNamespace(
+            a2_windows=True,
+            drain_control_receiver=active,
+            wake_control_receiver=lambda: pytest.fail("interrupted active receiver"),
+            close=lambda: pytest.fail("released active windows"),
+        )
+    )
+    with pytest.raises(RuntimeError, match="control traffic is active"):
+        worker.stop_ffn_server_loop()
+    assert not worker._ffn_shutdown_event.is_set()
+
+
+def test_a2_stop_retains_windows_until_join():
+    _require_npu_runtime()
+    worker = _new_ffn_worker()
+    calls = []
+    worker.model_runner = SimpleNamespace(
+        connector=SimpleNamespace(
+            a2_windows=True,
+            drain_control_receiver=lambda: calls.append("drain"),
+            wake_control_receiver=lambda: calls.append("wake"),
+            close=lambda: calls.append("close"),
+        )
+    )
+    worker._ffn_shutdown_event = threading.Event()
+    worker._ffn_thread = SimpleNamespace(
+        join=lambda timeout: calls.append("join"), is_alive=lambda: True
+    )
+    with pytest.raises(RuntimeError, match="retain resources"):
+        worker.stop_ffn_server_loop()
+    assert calls == ["drain", "wake", "join"]
+    worker._ffn_thread.is_alive = lambda: False
+    worker.stop_ffn_server_loop()
+    assert calls[-2:] == ["join", "close"]
+
+
+def test_a2_per_peer_window_and_restart(monkeypatch):
+    from afd_plugin.connectors.npu.camp2p import a2_windows
+
+    monkeypatch.setattr(a2_windows, "_session", threading.Lock())
+    reserve = a2_windows.reserve_windows
+    for a, f in [(3, 2), (8, 1), (0, 1), (1, 0)]:
+        with pytest.raises(ValueError, match="fan-in"):
+            reserve(a, f, 4096, 2048, 6, 2, 32)
+    limit = ((26 << 20) - 8 * 512 - 32) // 4144
+    with pytest.raises(ValueError, match="per HCCL window"):
+        reserve(2, 1, limit + 1, 2048, 6, 2, 32)
+    reserve(2, 1, 4096, 2048, 6, 2, 32)
+    with pytest.raises(RuntimeError, match="Restart"):
+        reserve(2, 1, 4096, 2048, 6, 2, 32)

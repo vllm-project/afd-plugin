@@ -54,6 +54,8 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
     from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
+    from afd_plugin.connectors.npu.camp2p import CAMP2pAFDConnector
+
 logger = logging.getLogger(__name__)
 
 FFN_SHUTDOWN_TIMEOUT_SECONDS = 5
@@ -268,6 +270,13 @@ class AFDNPUFFNWorker(NPUWorker):
             or self.model_runner.session.requires_drain
         )
 
+    def wait_for_ffn_loop_error(self, interval_s: float) -> None:
+        """Release the GIL while the connector thread runs between health checks."""
+        thread = self._ffn_thread
+        if thread is not None and self._ffn_loop_error is None:
+            thread.join(timeout=interval_s)
+        self.raise_ffn_loop_error_if_any()
+
     def raise_ffn_loop_error_if_any(self) -> None:
         error = self._ffn_loop_error
         if error is not None:
@@ -314,20 +323,29 @@ class AFDNPUFFNWorker(NPUWorker):
             self._ffn_thread = None
             self._ffn_shutdown_event = None
             return
-        if event is not None:
+        connector = self.model_runner.connector
+        a2 = (
+            cast("CAMP2pAFDConnector", connector)
+            if getattr(connector, "a2_windows", False)
+            else None
+        )
+        if event is not None and not event.is_set():
+            if a2 is not None:
+                a2.drain_control_receiver()
             event.set()
-
-        # CAM recv blocks in the connector operator. Release the communicator
-        # first so the daemon can observe the shutdown event, then wait for it
-        # before the parent runner releases model tensors.
-        self.model_runner.connector.close()
+        if a2 is not None:
+            a2.wake_control_receiver()
+        else:
+            connector.close()
         thread = self._ffn_thread
         if thread is not None:
             thread.join(timeout=FFN_SHUTDOWN_TIMEOUT_SECONDS)
             if thread.is_alive():
                 raise RuntimeError(
-                    "AFD NPU FFN worker loop did not stop after connector close",
+                    "AFD NPU FFN worker loop did not stop; retain resources",
                 )
+        if a2 is not None:
+            a2.close()
         self._ffn_thread = None
         self._ffn_shutdown_event = None
         self.raise_ffn_loop_error_if_any()

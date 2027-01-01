@@ -46,6 +46,10 @@ endif()
 # compile_ascendc_all_ops_so.py via --compile-options). The current source dir
 # is added so op_host sources resolve the ../op_kernel/ tiling headers.
 set(CODE_GEN_COMPILE_OPTS -I${CMAKE_CURRENT_SOURCE_DIR})
+if(ASCEND_COMPUTE_UNIT STREQUAL "ascend910b")
+    add_definitions(-DAFD_ARCH_A2)
+    list(APPEND CODE_GEN_COMPILE_OPTS -DAFD_ARCH_A2)
+endif()
 if(DEFINED ASCEND_COMPUTE_UNIT AND "${ASCEND_COMPUTE_UNIT}" MATCHES "ascend950")
     add_definitions(-DAFD_TILING_HAS_COMM_ENGINE=1)
     list(APPEND CODE_GEN_COMPILE_OPTS -DAFD_TILING_HAS_COMM_ENGINE=1)
@@ -194,6 +198,12 @@ target_compile_options(cust_optiling PRIVATE
 if(EXISTS "${MEGA_ROOT}")
     foreach(target cust_opapi cust_op_proto cust_optiling)
         target_compile_features(${target} PRIVATE cxx_std_17)
+    endforeach()
+endif()
+if(ASCEND_COMPUTE_UNIT STREQUAL "ascend910b")
+    foreach(target cust_op_proto cust_optiling cust_opapi)
+        target_compile_definitions(${target} PRIVATE AFD_A2_CHANNEL_RUNTIME)
+        target_link_libraries(${target} PRIVATE hcomm c_sec)
     endforeach()
 endif()
 npu_op_package_add(${package_name}

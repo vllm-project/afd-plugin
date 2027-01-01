@@ -840,6 +840,32 @@ def test_missing_transport_operators_fail_before_native_device_and_hccl(npu_work
     assert npu_worker.events == ["ops"]
 
 
+@pytest.mark.parametrize("failure", ["none", "before", "during"])
+def test_mp_ffn_health_wait(ffn_owners, failure):
+    _, _, module = ffn_owners
+    cls = module.AFDNPUFFNWorker
+    worker = cls.__new__(cls)
+    error = ValueError("failed")
+    worker._ffn_loop_error = error if failure == "before" else None
+    worker._requires_async_drain = lambda: False
+    waits = []
+
+    def join(*, timeout):
+        waits.append(timeout)
+        if failure == "during":
+            worker._ffn_loop_error = error
+
+    worker._ffn_thread = SimpleNamespace(join=join)
+    if failure == "none":
+        worker.wait_for_ffn_loop_error(0.5)
+    else:
+        with pytest.raises(RuntimeError, match="FFN worker loop failed") as exc:
+            worker.wait_for_ffn_loop_error(0.5)
+        assert exc.value.__cause__ is error
+    assert waits == ([] if failure == "before" else [0.5])
+    worker.raise_ffn_loop_error_if_any()
+
+
 @pytest.mark.parametrize("npu_worker", ["ffn"], indirect=True)
 def test_ffn_device_capability_fails_before_workspace_or_runner(npu_worker):
     npu_worker.module.get_ascend_device_type.return_value = object()
