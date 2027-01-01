@@ -176,6 +176,73 @@ def test_reinstalled_vllm_can_be_patched_again(site_dir):
     assert _package(site_dir) == PATCHED
 
 
+@pytest.mark.parametrize("state", ["stock", "applied", "reinstalled"])
+@pytest.mark.parametrize("linked", ["", "/example", "/example/vllm"])
+def test_revert_never_deletes_outside_the_installation(
+    site_dir, tmp_path, state, linked
+):
+    if state != "stock":
+        vllm_backport.apply_backport("example", site_dir)
+    if state == "reinstalled":
+        (site_dir / "vllm/config.py").write_text(ORIGINAL["vllm/config.py"])
+    link = site_dir / f"{vllm_backport.ORIGINALS_DIR}{linked}"
+    outside = tmp_path / "outside"
+    if link.exists():
+        link.rename(outside)
+    else:
+        outside.mkdir()
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(outside)
+    for extra in ("mine.txt", "example/mine.txt", "example/vllm/mine.txt"):
+        (outside / extra).parent.mkdir(parents=True, exist_ok=True)
+        (outside / extra).write_text("keep")
+    external, package = _tree(outside), _package(site_dir)
+
+    with pytest.raises(RuntimeError, match="is not a regular directory"):
+        vllm_backport.revert_backport("example", site_dir)
+    assert _tree(outside) == external
+    assert _package(site_dir) == package
+
+
+def test_revert_keeps_files_it_did_not_save(site_dir):
+    vllm_backport.apply_backport("example", site_dir)
+    mine = site_dir / vllm_backport.ORIGINALS_DIR / "example/mine.txt"
+    mine.write_text("keep")
+    vllm_backport.revert_backport("example", site_dir)
+    assert _package(site_dir) == ORIGINAL
+    assert mine.read_text() == "keep"
+    mine.unlink()
+    vllm_backport.revert_backport("example", site_dir)
+    assert not (site_dir / vllm_backport.ORIGINALS_DIR).exists()
+
+
+@pytest.mark.parametrize(
+    ("build", "torch_cuda", "accepted"),
+    [
+        ("", "13.0", True),
+        ("+cu129", "12.9", True),
+        ("+precompiled", "13.0", True),
+        ("", None, False),
+        ("+cpu", "13.0", False),
+        ("+rocm721", None, False),
+        ("+empty", "13.0", False),
+        ("+xpu", None, False),
+    ],
+)
+def test_only_cuda_builds_are_accepted(
+    site_dir, monkeypatch, build, torch_cuda, accepted
+):
+    monkeypatch.setattr(
+        importlib.metadata, "version", lambda _: TARGET_VLLM_VERSION + build
+    )
+    monkeypatch.setattr(vllm_backport, "_torch_cuda_version", lambda: torch_cuda)
+    if accepted:
+        vllm_backport._check_environment("example")
+        return
+    with pytest.raises(RuntimeError, match="needs a CUDA build"):
+        vllm_backport._check_environment("example")
+
+
 @pytest.mark.parametrize(
     ("version", "npu", "message"),
     [("0.0.1", False, "needs vLLM"), (TARGET_VLLM_VERSION, True, "not NPU")],
@@ -192,6 +259,20 @@ def test_cli_rejects_other_environments(site_dir, monkeypatch, version, npu, mes
     with pytest.raises(RuntimeError, match=message):
         vllm_backport.main(["apply", "example"])
     assert _tree(site_dir) == ORIGINAL
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_cli_revert_recommends_a_fresh_install(site_dir, monkeypatch, capsys, fails):
+    vllm_backport.apply_backport("example", site_dir)
+    monkeypatch.setattr(vllm_backport, "installed_site_dir", lambda: site_dir)
+    if fails:
+        (site_dir / "vllm/config.py").write_text("local_edit = True\n")
+        with pytest.raises(RuntimeError, match="unexpected files"):
+            vllm_backport.main(["revert", "example"])
+    else:
+        assert vllm_backport.main(["revert", "example"]) == 0
+        assert _package(site_dir) == ORIGINAL
+    assert vllm_backport.REVERT_WARNING in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("name", vllm_backport.available_backports())

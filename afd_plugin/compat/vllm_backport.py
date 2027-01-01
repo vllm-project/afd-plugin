@@ -8,7 +8,9 @@ vLLM process uses it:
 
     python -m afd_plugin.compat.vllm_backport apply mistral5
 
-This module uses only the standard library and never imports vLLM.
+``revert`` is best effort: always do a fresh vLLM install after it.
+
+This module never imports vLLM. Only `apply` imports PyTorch, to check its build.
 """
 
 from __future__ import annotations
@@ -20,13 +22,13 @@ import importlib.metadata
 import importlib.util
 import json
 import os
-import shutil
+import re
 import stat
 import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from enum import Enum
 from pathlib import Path
 from typing import Final, TypedDict
@@ -34,6 +36,12 @@ from typing import Final, TypedDict
 BACKPORTS_DIR: Final = Path(__file__).with_name("backports")
 # Next to the vllm package: the original of every file a backport changed.
 ORIGINALS_DIR: Final = ".afd_vllm_backport"
+# CUDA wheels have no suffix for the default CUDA version, else +cuNNN.
+CUDA_BUILD: Final = re.compile(r"(cu\d+|precompiled)?")
+REVERT_WARNING: Final = (
+    "WARNING: revert is a best-effort action. "
+    "Always do a fresh vLLM install after a revert."
+)
 
 
 class FileHashes(TypedDict):
@@ -184,6 +192,33 @@ def _originals(
     return originals
 
 
+def _saved_originals(name: str, site_dir: Path) -> list[str]:
+    """Return the saved originals this tool wrote; `_read` rejects links."""
+    saved = {
+        f"{ORIGINALS_DIR}/{name}/{path}": sides["before"]
+        for path, sides in load_manifest(name)["files"].items()
+        if sides["before"] is not None
+    }
+    return [
+        path for path, before in saved.items() if _hash(_read(site_dir, path)) == before
+    ]
+
+
+def _remove_originals(name: str, site_dir: Path) -> None:
+    """Delete only the saved originals, then the directories left empty."""
+    for path in _saved_originals(name, site_dir):
+        _write(site_dir, path, None)
+    parents = {
+        parent
+        for path in load_manifest(name)["files"]
+        for parent in Path(ORIGINALS_DIR, name, path).parents
+        if parent != Path(".")
+    }
+    for parent in sorted(parents, key=lambda item: len(item.parts), reverse=True):
+        with suppress(OSError):  # Missing, or holds a file that is not ours.
+            (site_dir / parent).rmdir()
+
+
 def _patched(
     name: str, originals: Mapping[str, bytes | None]
 ) -> dict[str, bytes | None]:
@@ -257,9 +292,17 @@ def revert_backport(name: str, site_dir: Path) -> None:
     files = load_manifest(name)["files"]
     with _locked(site_dir):
         current = _read_all(site_dir, files)
+        _saved_originals(name, site_dir)  # Reject links before any write.
         if _state(files, current) is not BackportState.NOT_APPLIED:
             _install(site_dir, current, _originals(name, site_dir, current))
-        shutil.rmtree(site_dir / ORIGINALS_DIR / name, ignore_errors=True)
+        _remove_originals(name, site_dir)
+
+
+def _torch_cuda_version() -> str | None:
+    """Return the CUDA version PyTorch was built for, without using a GPU."""
+    import torch
+
+    return torch.version.cuda
 
 
 def _check_environment(name: str) -> None:
@@ -268,8 +311,11 @@ def _check_environment(name: str) -> None:
         raise RuntimeError(f"{name}: backports are for CUDA environments, not NPU")
     expected = load_manifest(name)["vllm_version"]
     installed = importlib.metadata.version("vllm")
-    if installed.split("+")[0] != expected:
+    release, _, build = installed.partition("+")
+    if release != expected:
         raise RuntimeError(f"{name}: needs vLLM {expected}, found {installed}")
+    if not CUDA_BUILD.fullmatch(build) or _torch_cuda_version() is None:
+        raise RuntimeError(f"{name}: needs a CUDA build of vLLM, found {installed}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -283,6 +329,8 @@ def main(argv: list[str] | None = None) -> int:
         _check_environment(args.name)
         apply_backport(args.name, site_dir)
     elif args.action == "revert":
+        # Printed first, so that it also shows if the revert fails.
+        print(REVERT_WARNING, file=sys.stderr)
         revert_backport(args.name, site_dir)
         wanted = BackportState.NOT_APPLIED
     state = backport_state(args.name, site_dir)

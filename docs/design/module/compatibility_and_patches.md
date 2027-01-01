@@ -43,7 +43,7 @@ verified_platform_refs:
 related_issues:
   - "#86"
   - "#129"
-last_reviewed: 2026-12-29
+last_reviewed: 2027-01-01
 ---
 
 # Compatibility and patches
@@ -151,7 +151,11 @@ and after. Each file is replaced in one step, never edited in place, because
 package managers share files between environments through hardlinks. The
 originals are kept in `.afd_vllm_backport/` next to the `vllm` package: an error
 rolls back, and a killed run can be completed or reverted by running the tool
-again. NPU environments and other vLLM versions are rejected.
+again. `apply` accepts only a CUDA build of the pinned vLLM release.
+
+`revert` is a best-effort action: it restores the files in the manifest and
+deletes only the originals it saved, never through a link. Always do a fresh
+vLLM install after a revert.
 
 Patches hold upstream code only: tests, docs and recipes are left out, and AFD
 changes stay in the plugin. The CI image keeps the released vLLM; a job that
