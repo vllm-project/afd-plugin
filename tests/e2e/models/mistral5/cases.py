@@ -28,15 +28,8 @@ SCENARIOS = (
 )
 # DeepEP M2N routes on Attention with native Shortcut Attention/MoE overlap
 # (no DBO). Minimum FFN rank count is 2 because Mistral 5 has 512 routed
-# experts and afdEP caps local experts per FFN rank at 256.
-DEEPEP_M2N_SCENARIOS = (
-    "afd-deepep-m2n-eager-1a2f",
-    "afd-deepep-m2n-graph-1a2f",
-    "afd-deepep-m2n-eager-2a2f",
-    "afd-deepep-m2n-graph-2a2f",
-    "afd-deepep-m2n-graph-tp2-2a2f",
-)
-# Standalone FFN service twins (`torchrun -m afd_plugin.ffn_faas`).
+# experts and afdEP caps local experts per FFN rank at 256. The FFN runs on the
+# standalone FFN service only (`torchrun -m afd_plugin.ffn_faas`).
 DEEPEP_M2N_FFN_SERVICE_SCENARIOS = (
     "afd-deepep-m2n-faas-eager-1a2f",
     "afd-deepep-m2n-faas-graph-1a2f",
@@ -65,11 +58,6 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     profiles = {
         "baseline-eager": (True, False, 1, 1, 0),
         "baseline-graph": (True, True, 1, 1, 0),
-        "afd-deepep-m2n-eager-1a2f": (False, False, 1, 1, 2),
-        "afd-deepep-m2n-graph-1a2f": (False, True, 1, 1, 2),
-        "afd-deepep-m2n-eager-2a2f": (False, False, 2, 1, 2),
-        "afd-deepep-m2n-graph-2a2f": (False, True, 2, 1, 2),
-        "afd-deepep-m2n-graph-tp2-2a2f": (False, True, 1, 2, 2),
         "afd-deepep-m2n-faas-eager-1a2f": (False, False, 1, 1, 2),
         "afd-deepep-m2n-faas-graph-1a2f": (False, True, 1, 1, 2),
         "afd-deepep-m2n-faas-eager-2a2f": (False, False, 2, 1, 2),
@@ -78,7 +66,6 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     }
     baseline, graph, attention_dp, attention_tp, ffn_ranks = profiles[case_id]
     execution = DECODE_GRAPH if graph else EAGER
-    ffn_service = case_id in DEEPEP_M2N_FFN_SERVICE_SCENARIOS
     deployment = execution.deployment(
         backend="gpu",
         attention=(attention_dp, attention_tp),
@@ -89,7 +76,7 @@ def build_case(case_id: str, environment: CaseEnvironment) -> Case:
     )
     if baseline:
         deployment = replace(deployment, max_num_batched_tokens=None)
-    elif ffn_service:
+    else:
         assert deployment.ffn is not None
         # The standalone FFN service does not inherit common_vllm_args.
         deployment = replace(
@@ -138,6 +125,6 @@ if __name__ == "__main__":
     raise SystemExit(
         case_main(
             build_case,
-            (*SCENARIOS, *DEEPEP_M2N_SCENARIOS, *DEEPEP_M2N_FFN_SERVICE_SCENARIOS),
+            (*SCENARIOS, *DEEPEP_M2N_FFN_SERVICE_SCENARIOS),
         )
     )

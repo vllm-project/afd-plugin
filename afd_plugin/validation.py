@@ -88,6 +88,9 @@ M2N_FFN_SERVICE_ONLY_MODEL_ARCHITECTURES: Final[dict[str, str]] = {
     "DeepseekV41RoutedExperts": "DeepSeek-V4.1",
     "GlmMoeDsaForCausalLM": "GLM-5.x",
     "GlmMoeDsaRoutedExperts": "GLM-5.x",
+    "Mistral5ForCausalLM": "Mistral 5",
+    "Mistral5ForConditionalGeneration": "Mistral 5",
+    "Mistral5RoutedExperts": "Mistral 5",
 }
 # DeepEP M2N Attention-side wrappers that split routed tokens across TP
 # independently of vLLM's ``use_sequence_parallel_moe`` flag (which vLLM sets

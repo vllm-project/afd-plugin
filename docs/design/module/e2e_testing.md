@@ -297,7 +297,9 @@ explicit node IDs. The local-only TP2 Graph + DBO case is outside the eleven-cas
 ready/merge CI gate. Qwen3.6 MoE's DeepEP M2N and standalone FFN service entries
 add three GPU-only cases each. Gemma 4 MoE adds native eager and graph
 controls and two GPU-only standalone FFN service cases, with no `vllm serve`
-M2N case. Every DeepEP M2N case has a standalone FFN
+M2N case. Mistral 5 adds native eager and graph controls and five GPU-only
+standalone FFN service cases, also with no `vllm serve` M2N case. Every other
+DeepEP M2N case has a standalone FFN
 service twin (`afd-deepep-m2n-faas-*`); the `vllm serve` M2N cases remain for
 comparison until the GPU FFN Worker path is removed
 ([RFC #641](https://github.com/vllm-project/afd-plugin/issues/641)). The

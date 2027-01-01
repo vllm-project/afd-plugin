@@ -150,10 +150,10 @@ run 2A2F with `compute_gate_on_attention=true`:
   `--attention-backend TRITON_ATTN`: on H100, vLLM 0.34's default FA4 attention
   corrupts Gemma 4 output even without AFD. The baselines drop the preset's
   8-token batch budget, with which vLLM 0.34 cannot compile Gemma 4's router.
-- **Mistral 5 Nano** (`test_mistral5`, `test_mistral5_deepep_m2n`, and
+- **Mistral 5 Nano** (`test_mistral5` and
   `test_mistral5_deepep_m2n_ffn_service`) runs native 1-GPU controls
   (`baseline-{eager,graph}`), DeepEP M2N `1A2F` and `2A2F` (DP2 and Attention
-  TP2) eager and `FULL_DECODE_ONLY` graph on a vLLM with the
+  TP2) eager and `FULL_DECODE_ONLY` graph on the FFN service only, on a vLLM with the
   [Mistral 5 backport](../../docs/installation.md#mistral-5-backport), text-only (`--tokenizer-mode mistral
   --config-format mistral --language-model-only`), without DBO (Shortcut Latent
   MoE overlaps Attention and routed experts natively). GSM8K sets

@@ -399,6 +399,10 @@ _FFN_SERVICE_ONLY_ARCHITECTURES = {
         "AFDGlmMoeDsaForCausalLM",
         "DeepseekV41ForCausalLM",
         "AFDDeepseekV41ForCausalLM",
+        "Mistral5ForCausalLM",
+        "AFDMistral5ForCausalLM",
+        "Mistral5ForConditionalGeneration",
+        "AFDMistral5ForConditionalGeneration",
     ),
     # AFDFFNWorker validates the checkpoint's architecture, the FFN service
     # the FFN-only alias it has already selected.
@@ -409,6 +413,11 @@ _FFN_SERVICE_ONLY_ARCHITECTURES = {
         "DeepseekV41ForCausalLM",
         "AFDDeepseekV41ForCausalLM",
         "AFDDeepseekV41RoutedExperts",
+        "Mistral5ForCausalLM",
+        "AFDMistral5ForCausalLM",
+        "Mistral5ForConditionalGeneration",
+        "AFDMistral5ForConditionalGeneration",
+        "AFDMistral5RoutedExperts",
     ),
 }
 
@@ -430,13 +439,14 @@ _FFN_SERVICE_ONLY_ARCHITECTURES = {
         pytest.param(
             "P2pNcclAFDConnector",
             True,
-            "AFD (GLM-5.x|DeepSeek-V4.1) on CUDA supports only",
+            "AFD (GLM-5.x|DeepSeek-V4.1|Mistral 5) on CUDA supports only",
             id="p2p",
         ),
         pytest.param(
             "DeepEPM2NAFDConnector",
             False,
-            "AFD (GLM-5.x|DeepSeek-V4.1) runs the FFN on the standalone FFN service",
+            "AFD (GLM-5.x|DeepSeek-V4.1|Mistral 5) runs the FFN on the standalone "
+            "FFN service",
             id="m2n-ffn-worker",
         ),
         pytest.param("DeepEPM2NAFDConnector", True, None, id="m2n-ffn-service"),
@@ -531,13 +541,6 @@ def test_preflight_admits_only_m2n_with_the_ffn_service(
             False,
             id="ffn-rejects-sp-moe",
         ),
-        pytest.param(
-            "attention",
-            "P2pNcclAFDConnector",
-            "Mistral5ForCausalLM",
-            False,
-            id="p2p-rejects-sp-moe",
-        ),
     ],
 )
 def test_routed_transport_allows_dp_tp_sp_moe_only_for_supported_attention_models(
@@ -564,7 +567,10 @@ def test_routed_transport_allows_dp_tp_sp_moe_only_for_supported_attention_model
         return
     with pytest.raises(RuntimeError, match="static expert parallelism"):
         validate_gpu_model_runner_v2_config(
-            mrv2_config, expected_role=role, device_type="cuda"
+            mrv2_config,
+            expected_role=role,
+            device_type="cuda",
+            ffn_service=role == "ffn",
         )
 
 

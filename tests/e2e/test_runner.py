@@ -1040,13 +1040,7 @@ def test_qwen3_nccl_cases_keep_nccl_under_the_transport_switch(
     assert ("transport", "nixl_afd") in twin.deployment.connector_extra_config
 
 
-@pytest.mark.parametrize(
-    "case_id",
-    (
-        *mistral5_cases.DEEPEP_M2N_SCENARIOS,
-        *mistral5_cases.DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
-    ),
-)
+@pytest.mark.parametrize("case_id", mistral5_cases.DEEPEP_M2N_FFN_SERVICE_SCENARIOS)
 def test_mistral5_m2n_cases_take_the_transport_switch_on_both_roles(
     tmp_path, monkeypatch, case_id
 ):

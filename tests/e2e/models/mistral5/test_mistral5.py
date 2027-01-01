@@ -19,7 +19,6 @@ from tests.conftest import (
 from tests.e2e.environment import model_case_command
 from tests.e2e.models.mistral5.cases import (
     DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
-    DEEPEP_M2N_SCENARIOS,
     SCENARIOS,
 )
 
@@ -74,13 +73,6 @@ def _prepare_e2e_assets() -> Iterator[None]:
 @pytest.mark.e2e
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=SCENARIOS)
 def test_mistral5(scenario: str, tmp_path: Path) -> None:
-    command = build_runner_command(scenario, tmp_path / scenario)
-    run_case_entry(command, tmp_path / scenario)
-
-
-@pytest.mark.e2e
-@pytest.mark.parametrize("scenario", DEEPEP_M2N_SCENARIOS, ids=DEEPEP_M2N_SCENARIOS)
-def test_mistral5_deepep_m2n(scenario: str, tmp_path: Path) -> None:
     command = build_runner_command(scenario, tmp_path / scenario)
     run_case_entry(command, tmp_path / scenario)
 

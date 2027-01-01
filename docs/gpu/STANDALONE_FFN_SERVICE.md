@@ -36,6 +36,7 @@ Routing, shared experts and dense layers run on Attention.
 | `DeepseekV41ForCausalLM` (text-only, service only) | `AFDDeepseekV41RoutedExperts`, an FFN-only shell | `model.layers.<i>.ffn.experts` only: routed experts |
 | `Gemma4ForCausalLM` (through `--hf-overrides`, Attention TP1, no DBO) | `AFDGemma4RoutedExperts`, an FFN-only shell | `model.layers.<i>.experts` only: routed experts |
 | `GlmMoeDsaForCausalLM` (GLM-5.x, service only; validated with GLM-5.3 MXFP4xFP8 on GB200) | `AFDGlmMoeDsaRoutedExperts`, an FFN-only model | `model.layers.<i>.mlp` only on MoE layers: router and routed experts, no shared experts |
+| `Mistral5ForCausalLM`, `Mistral5ForConditionalGeneration` (text-only, service only, no DBO; needs the [vLLM backport](../installation.md#mistral-5-backport)) | `AFDMistral5RoutedExperts`, an FFN-only shell | `model.layers.<i>.mlp.experts` only on MoE layers: latent routed experts |
 
 DeepSeek-V4 F holds the gate and shared experts of vLLM's native block but
 never runs them.

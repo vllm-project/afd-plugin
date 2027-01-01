@@ -45,7 +45,7 @@ verified_platform_refs:
   - "Qwen3.6 MoE DeepEP M2N 2A2F E2E paths (eager, graph, Attention TP2), also on the standalone FFN service"
   - "Gemma 4 26B-A4B DeepEP M2N 2A2F E2E paths (eager, graph) on the standalone FFN service, with TRITON_ATTN"
   - "Ascend 950DT: V2-Lite CAMP2P and V4-Flash CAMP2P and Async Mega at 401ef2544977, docs/support.md"
-  - "Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) DeepEP M2N E2E paths on single-node H20-3e at vLLM fc695559 (1A2F eager/graph on FFN service and Worker, 2A2F DP2/TP2 graph on FFN service)"
+  - "Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) DeepEP M2N E2E paths on single-node H20-3e at vLLM fc695559 (1A2F eager/graph and 2A2F DP2/TP2 graph on the FFN service)"
   - "DeepSeek V4 CUDA contract tests and E2E profiles; see docs/support.md for hardware scope"
   - "DeepSeek V4 Ascend Hash-id boundary has focused unit coverage and a historical manual Ascend 950 run"
   - "DeepSeek V4.1: historical A1/F12 W8A8 eager non-layered run in PR #534; current layered path is not hardware-qualified"
@@ -684,9 +684,11 @@ checkpoints), and DeepEP M2N only with `compute_gate_on_attention=true`.
 Attention accepts `DP > 1` combined with `TP > 1` even though vLLM sets
 `use_sequence_parallel_moe` automatically for that layout, because
 `AFDMistral5DecoderLayer` splits routed tokens across TP directly via
-`sequence_parallel_chunk` and keeps `sp_residual` disabled. It rejects P2P,
-DBO/ubatching, dense-only checkpoints, missing `moe_latent_size`, speculative
-decoding, LoRA, and NPU execution.
+`sequence_parallel_chunk` and keeps `sp_residual` disabled. The FFN runs on the
+standalone FFN service only; the GPU worker preflight rejects the `vllm serve`
+FFN Worker before distributed init. It also rejects DBO/ubatching, dense-only
+checkpoints, missing `moe_latent_size`, speculative decoding, LoRA, and NPU
+execution.
 
 ## Forward-context contract
 
