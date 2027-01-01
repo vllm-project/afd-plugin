@@ -99,8 +99,13 @@ def test_ffn_shell_builds_and_loads_only_the_routed_experts(ffn_config, prefix):
     ]
     assert [name for name, _ in shell.named_parameters()] == experts
     assert loaded == set(experts[-2:])
-    assert torch.equal(shell.get_routed_experts(3).w13_weight, gate_up)
-    assert torch.equal(shell.get_routed_experts(3).w2_weight, down)
+    # vLLM pads each half of w13, and w2, for some kernels (Blackwell: to 128).
+    routed_experts = shell.get_routed_experts(3)
+    gate, up = routed_experts.w13_weight.chunk(2, dim=1)
+    size = MOE_INTERMEDIATE_SIZE
+    assert torch.equal(gate[:, :size], gate_up[:, :size])
+    assert torch.equal(up[:, :size], gate_up[:, size:])
+    assert torch.equal(routed_experts.w2_weight[..., :size], down)
 
 
 @pytest.mark.parametrize(
