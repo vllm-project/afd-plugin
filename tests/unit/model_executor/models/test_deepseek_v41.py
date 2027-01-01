@@ -247,9 +247,11 @@ def test_ffn_shell_builds_and_loads_only_the_experts(cpu_m2n):
     }
     assert loaded == {f"model.layers.3.{path}" for path in expert_paths}
     experts = shell.get_routed_experts(3)
-    assert torch.equal(experts.w13_weight[5, :MOE_INTERMEDIATE_SIZE], w1)
-    assert torch.equal(experts.w13_weight[5, MOE_INTERMEDIATE_SIZE:], w3)
-    assert torch.equal(experts.w2_weight[5], w2)
+    # vLLM pads each half of w13, and w2, for some kernels (Blackwell: to 128).
+    loaded_w1, loaded_w3 = experts.w13_weight[5].chunk(2)
+    assert torch.equal(loaded_w1[:MOE_INTERMEDIATE_SIZE], w1)
+    assert torch.equal(loaded_w3[:MOE_INTERMEDIATE_SIZE], w3)
+    assert torch.equal(experts.w2_weight[5, :, :MOE_INTERMEDIATE_SIZE], w2)
     assert experts.activation == MoEActivation.SILU
     assert experts.moe_config.swiglu_limit == SWIGLU_LIMIT
     assert shell.get_experts_layer_indices() == tuple(range(NUM_LAYERS))
