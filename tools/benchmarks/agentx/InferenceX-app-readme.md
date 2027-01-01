@@ -40,9 +40,9 @@ python3 tools/benchmarks/agentx/inferencex.py preview --out "$PREVIEW" \
 
 This writes `1.json` and `2.json`. A cell that is not scored, did not finish, or
 failed validation is refused, and so are cells that differ in more than concurrency.
-A cell whose `run.env` changed since it was scored must be scored again. Put native and AFD in separate files:
-the dashboard groups points by hardware, framework and speculative method, which
-are the same for both.
+A cell whose `run.env` or AgentX exports changed since it was scored must be scored
+again. Put native and AFD in separate files: the dashboard groups points by
+hardware, framework and speculative method, which are the same for both.
 
 ## 3. Set up the dashboard
 

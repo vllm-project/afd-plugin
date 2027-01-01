@@ -18,8 +18,8 @@ A cell whose run failed, was cancelled, or never finished keeps its row and
 every number it did collect; it is marked incomplete in ``summary.md`` and in
 the table's status column. That column also shows the current InferenceX verdict:
 a complete cell is ``ok`` only when ``inferencex.py score`` accepted it with the
-settings ``run.env`` holds now. A ``summary.json`` made from other settings is not
-used: the row is computed again.
+settings ``run.env`` holds and the AgentX exports the cell has now. A
+``summary.json`` made from other settings is not used: the row is computed again.
 
 Standard library only, so it runs in any Python 3.9+.
 """
@@ -27,6 +27,7 @@ Standard library only, so it runs in any Python 3.9+.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -37,6 +38,7 @@ from typing import Any
 
 AGENTX_EXPORT = "profile_export_aiperf.json"
 SERVER_EXPORT = "server_metrics_export.json"
+REQUESTS_EXPORT = "profile_export.jsonl"
 # Written by inferencex.py, after the summary.
 SCORE_DIR = "inferencex"
 VALIDATION_FILE = "validation.json"
@@ -251,6 +253,28 @@ def write_summary(cell: Path, summary: dict[str, Any]) -> None:
     (cell / "summary.md").write_text(cell_markdown(summary))
 
 
+def export_digests(cell: Path) -> dict[str, str]:
+    """The content of the exports behind the cell's numbers and verdict. Unlike a
+    timestamp, it survives copying the cell."""
+    exports = (
+        cell / "agentx" / n for n in (REQUESTS_EXPORT, AGENTX_EXPORT, SERVER_EXPORT)
+    )
+    return {
+        export.name: hashlib.sha256(export.read_bytes()).hexdigest()
+        for export in exports
+        if export.is_file()
+    }
+
+
+def changed_since_scoring(cell: Path, validation: dict[str, Any]) -> str | None:
+    """What the verdict no longer describes, if anything."""
+    if validation.get("settings") != read_env(cell / "run.env"):
+        return "run.env"
+    if validation.get("exports") != export_digests(cell):
+        return "exports"
+    return None
+
+
 def fmt(value: Any, digits: int = 2) -> str:
     if isinstance(value, float):
         return "—" if math.isnan(value) else f"{value:,.{digits}f}"
@@ -347,7 +371,7 @@ TABLE_COLUMNS = [
 ]
 
 
-def status_text(summary: dict[str, Any], validation: dict[str, Any] | None) -> str:
+def status_text(cell: Path, summary: dict[str, Any]) -> str:
     """`ok`, or what keeps the row from being a complete, valid measurement."""
     reasons = summary.get("incomplete")
     if reasons is None:
@@ -355,10 +379,12 @@ def status_text(summary: dict[str, Any], validation: dict[str, Any] | None) -> s
         reasons = incomplete_reasons(summary["settings"], summary)
     if reasons:
         return f"incomplete ({', '.join(reasons)})"
+    # Scoring runs after the summary is written, and can be repeated.
+    validation = read_json(cell / SCORE_DIR / VALIDATION_FILE)
     if validation is None:
         return "unscored"
-    if validation.get("settings") != summary["settings"]:
-        return "unscored (run.env changed since)"
+    if changed := changed_since_scoring(cell, validation):
+        return f"unscored ({changed} changed since)"
     if not validation["valid"]:
         why = "; ".join(validation["rejected"]) or validation["message"]
         # The validator's message is free text; keep it inside one table cell.
@@ -366,12 +392,13 @@ def status_text(summary: dict[str, Any], validation: dict[str, Any] | None) -> s
     return "ok"
 
 
-def table_row(summary: dict[str, Any], validation: dict[str, Any] | None) -> list[str]:
+def table_row(cell: Path) -> list[str]:
+    summary = current_summary(cell)
     env, m = summary["settings"], summary["metrics"]
     per_decode, per_total = "output_tok_s_per_decode_gpu", "output_tok_s_per_total_gpu"
     return [
         summary["run_id"],
-        status_text(summary, validation),
+        status_text(cell, summary),
         env.get("DEPLOYMENT", "?"),
         env.get("CONCURRENCY", "?"),
         env.get("MAX_CONTEXT_LENGTH", "?") or "uncapped",
@@ -391,11 +418,7 @@ def table(cells: list[Path]) -> str:
         "| " + " | ".join(TABLE_COLUMNS) + " |",
         "| " + " | ".join(["---"] * len(TABLE_COLUMNS)) + " |",
     ]
-    for cell in cells:
-        summary = current_summary(cell)
-        # Scoring runs after the summary is written, and can be repeated.
-        validation = read_json(cell / SCORE_DIR / VALIDATION_FILE)
-        lines.append("| " + " | ".join(table_row(summary, validation)) + " |")
+    lines += ["| " + " | ".join(table_row(cell)) + " |" for cell in cells]
     return "\n".join(lines) + "\n"
 
 

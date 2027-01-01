@@ -11,9 +11,9 @@ verifies that DIR holds that commit and that the cell's ``run.env`` can be score
 ``inferencex.py score --source DIR CELL...`` runs InferenceX's scorer
 (``process_agentic_result``) and validator (``validate_agentic_result``) on cells
 written by ``run_agentx.sh``. Each cell gets ``inferencex/result.json``, the
-aggregate InferenceX publishes per point, and ``inferencex/validation.json``. A
-summary made before ``run.env`` changed is written again. The exit status is 1 when
-a cell cannot be scored or is not valid.
+aggregate InferenceX publishes per point, and ``inferencex/validation.json``. Its
+``summary.json`` and ``summary.md`` are written again from the same exports. The exit
+status is 1 when a cell cannot be scored or is not valid.
 
 ``inferencex.py preview --out DIR --run-id N --label NAME CELL...`` writes
 ``DIR/N.json``, the file InferenceX's dashboard reads in local preview mode; see
@@ -39,11 +39,14 @@ from typing import Any
 
 from summarize import (
     AGENTX_EXPORT,
+    REQUESTS_EXPORT,
     SCORE_DIR,
     VALIDATION_FILE,
-    current_summary,
+    changed_since_scoring,
+    export_digests,
     incomplete_reasons,
     read_env,
+    summarize,
     write_summary,
 )
 
@@ -55,7 +58,7 @@ DOWNLOAD_TIMEOUT_S = 120
 # InferenceX's limit for a valid AgentX point (infx/bench/agentic/run.py).
 FAILED_REQUEST_THRESHOLD = "0.10"
 # The only AgentX exports the scorer and validator read.
-SCORER_INPUTS = ("profile_export.jsonl", AGENTX_EXPORT)
+SCORER_INPUTS = (REQUESTS_EXPORT, AGENTX_EXPORT)
 RESULT_FILE = "result.json"
 # The scorer looks up the replayed traces in the HF cache.
 INHERITED_ENV = ("PATH", "HOME", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE")
@@ -245,7 +248,6 @@ def score(cell: Path, source: Path) -> bool:
     clear(cell)
     settings = read_env(cell / "run.env")
     env = scorer_env(settings)
-    write_summary(cell, current_summary(cell))
     env |= {key: os.environ[key] for key in INHERITED_ENV if key in os.environ}
     env |= {
         "PYTHONPATH": str((source / PACKAGE_DIR).resolve()),
@@ -264,6 +266,9 @@ def score(cell: Path, source: Path) -> bool:
             if not source_file.is_file():
                 raise CellError(f"{source_file} is missing")
             (artifacts / name).symlink_to(source_file)
+        # After the check above: a cell that lost an export keeps its old numbers.
+        exports = export_digests(cell)
+        write_summary(cell, summarize(cell))
         env |= {
             "RESULT_DIR": scratch,
             "AGENTIC_OUTPUT_DIR": scratch,
@@ -300,6 +305,7 @@ def score(cell: Path, source: Path) -> bool:
                 "failed_request_threshold": float(FAILED_REQUEST_THRESHOLD),
                 "inferencex_commit": INFERENCEX_COMMIT,
                 "settings": settings,
+                "exports": exports,
             },
             indent=2,
         )
@@ -326,12 +332,12 @@ def preview(cells: list[Path], out: Path, run_id: int, label: str) -> Path:
         if not validation["valid"]:
             reasons = [*validation["rejected"], validation["message"]]
             raise CellError(f"{cell} is not a valid point: {'; '.join(reasons)}")
-        settings = read_env(cell / "run.env")
-        if validation.get("settings") != settings:
+        if changed := changed_since_scoring(cell, validation):
             raise CellError(
-                f"{cell}/run.env is not what was scored;"
+                f"{cell} is not what was scored: {changed} changed since;"
                 " run `inferencex.py score` again"
             )
+        settings = read_env(cell / "run.env")
         rows.append(json.loads(result.read_text()))
         started.append(settings["STARTED"])
         point = {key: settings.get(key, "") for key in CURVE_SETTINGS}
@@ -397,7 +403,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if all(valid) else 1
         else:
             print(preview(args.cells, args.out, args.run_id, args.label))
-    except (CellError, OSError, subprocess.CalledProcessError) as error:
+    except (
+        CellError,
+        OSError,
+        json.JSONDecodeError,
+        subprocess.CalledProcessError,
+    ) as error:
         print(f"inferencex: {error}", file=sys.stderr)
         return 1
     return 0

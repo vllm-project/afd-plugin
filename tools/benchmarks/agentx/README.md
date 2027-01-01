@@ -183,7 +183,7 @@ Results, under `RESULT_DIR/RUN_ID/`:
 | `agentx.log` | client log |
 | `summary.json`, `summary.md` | the cell's numbers |
 | `inferencex/result.json` | InferenceX's aggregate for the point, with P90 interactivity and total tok/s per GPU |
-| `inferencex/validation.json` | the verdict, its reasons, the settings scored and the commit of InferenceX's code |
+| `inferencex/validation.json` | the verdict, its reasons, the settings and checksums of the exports scored, and the commit of InferenceX's code |
 
 Across cells:
 
@@ -193,9 +193,10 @@ python3 tools/benchmarks/agentx/summarize.py --table /artifacts/agentx/gb200-* -
 
 The `Status` column reads the cell's current verdict: `ok` for a complete cell that
 was scored and accepted, `rejected` with the reason, `unscored` when there is no
-verdict (never scored, the last scoring failed, or `run.env` changed since), or
-`incomplete`. The numbers always follow the current `run.env`: after correcting a
-setting there, such as `DECODE_GPUS`, run `inferencex.py score` again.
+verdict (never scored, the last scoring failed, or `run.env` or an export changed
+since), or `incomplete`. After correcting a setting in `run.env`, such as
+`DECODE_GPUS`, or replacing an export under `agentx/`, run `inferencex.py score`
+again: it also writes `summary.json` and `summary.md` again from the current files.
 
 ## Metrics
 

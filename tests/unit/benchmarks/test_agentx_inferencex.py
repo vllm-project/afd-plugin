@@ -256,6 +256,61 @@ def test_table_follows_corrected_settings(scorer, tmp_path: Path):
     assert "decode / prefill GPUs 4 / 16" in (cell / "summary.md").read_text()
 
 
+def test_rescore_follows_repaired_exports(scorer, tmp_path: Path):
+    cell = write_cell(tmp_path / "cell", {"request_count": {"avg": 60.0}})
+    assert summarize.main([str(cell)]) == 0  # cached before scoring, as in a run
+    assert not inferencex.score(cell, tmp_path)
+    export = cell / "agentx" / inferencex.AGENTX_EXPORT
+    requests, throughput = {"avg": 100.0}, {"avg": 8000.0}
+    export.write_text(
+        json.dumps({"request_count": requests, "output_token_throughput": throughput})
+    )
+    assert inferencex.score(cell, tmp_path)  # run.env is unchanged
+    row = summarize.table([cell])
+    assert " | ok | " in row
+    assert " | 1,000.00 | " in row
+    cached = json.loads((cell / "summary.json").read_text())
+    assert cached["metrics"]["requests"] == 100.0
+    assert "| 1,000.00 |" in (cell / "summary.md").read_text()
+    export.unlink()
+    with pytest.raises(inferencex.CellError, match="missing"):
+        inferencex.score(cell, tmp_path)
+    assert json.loads((cell / "summary.json").read_text()) == cached
+
+
+@pytest.mark.parametrize(
+    "name",
+    [summarize.REQUESTS_EXPORT, summarize.AGENTX_EXPORT, summarize.SERVER_EXPORT],
+)
+def test_changed_exports_need_a_new_score(scorer, tmp_path: Path, name: str):
+    cell = write_cell(tmp_path / "cell")
+    export = cell / "agentx" / name
+    if not export.exists():
+        export.write_text("{}")
+    assert inferencex.score(cell, tmp_path)
+    assert " | ok | " in summarize.table([cell])
+    export.write_text(export.read_text() + "\n")
+    assert summarize.main([str(cell)]) == 0  # new numbers, but the old verdict
+    assert " | unscored (exports changed since) | " in summarize.table([cell])
+    with pytest.raises(inferencex.CellError, match="exports changed since"):
+        inferencex.preview([cell], tmp_path, 1, "label")
+    assert inferencex.score(cell, tmp_path)
+    assert " | ok | " in summarize.table([cell])
+    inferencex.preview([cell], tmp_path, 1, "label")
+
+
+def test_truncated_export_is_reported(scorer, tmp_path: Path, capsys):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / inferencex.COMMIT_FILE).write_text(inferencex.INFERENCEX_COMMIT)
+    cell = write_cell(tmp_path / "cell")
+    assert inferencex.score(cell, source)
+    (cell / "agentx" / inferencex.AGENTX_EXPORT).write_text('{"request_count": {')
+    assert inferencex.main(["score", "--source", str(source), str(cell)]) == 1
+    assert capsys.readouterr().err.startswith("inferencex: ")
+    assert " | unscored | " in summarize.table([cell])
+
+
 def test_preview_takes_one_curve(scorer, tmp_path: Path):
     first = write_cell(tmp_path / "a")
     second = write_cell(tmp_path / "b", CONCURRENCY="96")
