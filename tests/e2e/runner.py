@@ -61,6 +61,8 @@ from tests.e2e.models.deepseek_v4_flash.config import (
     DSV4_SYNC_SHAPES,
     sync_shape,
 )
+from tests.e2e.models.glm_5_4 import config as glm54_config
+from tests.e2e.models.glm_5_4.config import GLM54_SYNC_SCENARIOS
 from tests.e2e.multi_pod.layout import RoleSlot
 from tests.e2e.process_utils import (
     kill_processes_matching_environment,
@@ -266,6 +268,7 @@ def add_scenario_arguments(parser: argparse.ArgumentParser) -> None:
             "afd-graph-2a2f",
             "afd-graph-dbo-2a2f",
             *DSV4_SCENARIOS,
+            *GLM54_SYNC_SCENARIOS,
         ],
         required=True,
         help="Fixed E2E scenario to run.",
@@ -374,6 +377,14 @@ def configure_scenario(args: argparse.Namespace) -> None:
         ),
         DSV4_MEGA_SCENARIO: (False, False, False, 2, 2),
     }
+    for scenario in GLM54_SYNC_SCENARIOS:
+        settings[scenario] = (
+            False,
+            scenario == glm54_config.GLM54_SYNC_GRAPH_SCENARIO,
+            False,
+            glm54_config.GLM54_SYNC_ATTENTION_RANKS,
+            glm54_config.GLM54_SYNC_FFN_RANKS,
+        )
     for scenario, sync_profile in DSV4_SYNC_SHAPES.items():
         # The A5 host profile keeps native DBO off: split batches are the
         # current suspect for its DSA operator tiling failure.
@@ -415,6 +426,8 @@ def configure_scenario(args: argparse.Namespace) -> None:
         dsv4_config.configure_mega_scenario(args)
     elif args.scenario in DSV4_SYNC_CAMP2P_SCENARIOS:
         dsv4_config.configure_sync_camp2p_scenario(args)
+    elif args.scenario in GLM54_SYNC_SCENARIOS:
+        glm54_config.configure_scenario(args)
     if graph:
         args.cudagraph_capture_size = (
             profile.cudagraph_capture_size
@@ -656,6 +669,16 @@ def build_vllm_command(
             [
                 "--compilation-config",
                 json.dumps(profile_compilation_config, separators=(",", ":")),
+            ],
+        )
+    elif args.scenario in GLM54_SYNC_SCENARIOS and args.cuda_graph_full_decode_only:
+        cmd.extend(
+            [
+                "--compilation-config",
+                json.dumps(
+                    glm54_config.graph_compilation_config(),
+                    separators=(",", ":"),
+                ),
             ],
         )
     elif args.cuda_graph_full_decode_only:
@@ -1028,6 +1051,9 @@ def build_env(
             env["AFD_E2E_MRV2_EVIDENCE_START"] = str(mrv2_evidence_start)
     if args.baseline:
         env["VLLM_PLUGINS"] = "ascend" if args.device_backend == "npu" else ""
+    elif args.scenario in GLM54_SYNC_SCENARIOS:
+        # Resolve native GlmLoop architectures before AFD's role rewrite.
+        env["VLLM_PLUGINS"] = "ascend,ascend_model,afd"
     else:
         env["VLLM_PLUGINS"] = "ascend,afd" if args.device_backend == "npu" else "afd"
     if args.enable_dbo:

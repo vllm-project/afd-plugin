@@ -155,14 +155,40 @@ def _new_ffn_runner():
     # _ffn_layer_indices reads these; production runs with the gate on the
     # Attention side, so every layer index is a MoE FFN layer here.
     runner.afd_config = SimpleNamespace(compute_gate_on_attention=True)
+    hf_config = SimpleNamespace(
+        n_routed_experts=8,
+        first_k_dense_replace=0,
+        moe_layer_freq=1,
+    )
     runner.model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(
-            n_routed_experts=8,
-            first_k_dense_replace=0,
-            moe_layer_freq=1,
-        ),
+        hf_config=hf_config,
+        hf_text_config=hf_config,
     )
     return runner
+
+
+def test_npu_ffn_runner_constructor_reads_nested_text_config(monkeypatch):
+    _require_npu_runtime()
+    from afd_plugin.v1.worker.npu import ffn_model_runner
+
+    config = _vllm_config(role="ffn")
+    text_config = config.model_config.hf_text_config
+    text_config.num_hidden_layers = 78
+    config.model_config.hf_config = SimpleNamespace()
+    monkeypatch.setattr(ffn_model_runner, "_use_npu_aclgraph", lambda _: False)
+    monkeypatch.setattr(
+        ffn_model_runner,
+        "create_afd_npu_profiler",
+        lambda _role: None,
+    )
+
+    runner = ffn_model_runner.AFDNPUFFNModelRunner(
+        config,
+        SimpleNamespace(index=0, type="npu"),
+        _FakeFFNConnector(),
+    )
+
+    assert runner.num_layers == 78
 
 
 def test_npu_ffn_runner_executes_eager_ffn_step(monkeypatch):
@@ -971,3 +997,35 @@ def test_npu_attention_runner_load_model_initializes_connector_after_weights(
 
     assert events == ["model_load", "connector_init"]
     assert connector.is_initialized is True
+
+
+def test_npu_ffn_step_runs_model_forward_in_inference_mode(monkeypatch):
+    _require_npu_runtime()
+    from afd_plugin.v1.worker.npu import ffn_model_runner
+
+    inference_modes: list[bool] = []
+
+    class _InferenceModeModel(_FakeModel):
+        def compute_ffn_output(self, hidden_states, layer_idx, **kwargs):
+            inference_modes.append(ffn_model_runner.torch.is_inference_mode_enabled())
+            return super().compute_ffn_output(hidden_states, layer_idx, **kwargs)
+
+    _patch_ffn_forward_context(monkeypatch)
+    runner = _new_ffn_runner()
+    runner.vllm_config = _vllm_config(role="ffn")
+    runner.connector = _FakeFFNConnector()
+    runner.model = _InferenceModeModel()
+    runner.num_layers = 1
+    runner.max_num_tokens = 1
+    runner.use_aclgraph = False
+    runner._acl_graphs = {}
+    metadata = AFDTransferMetadata.create_attention_metadata(
+        layer_idx=0,
+        stage_idx=0,
+        seq_len=1,
+    )
+    runner.connector.attn_outputs.append(("hidden", metadata))
+
+    runner.execute_ffn_step(dp_metadata_list={0: _FakeDPMetadata([1])})
+
+    assert inference_modes == [True]

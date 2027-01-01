@@ -41,6 +41,9 @@ validation_paths:
   - "tests/e2e/models/deepseek_v4_flash/test_dspark_graph_checker.py"
   - "tests/e2e/models/deepseek_v4_flash/test_deepseek_v4_flash_multi_pod.py"
   - "tests/e2e/models/deepseek_v4_flash/test_sync_camp2p_npu.py"
+  - "tests/e2e/models/glm_5_4/config.py"
+  - "tests/e2e/models/glm_5_4/test_sync_camp2p_multi_pod.py"
+  - "tests/e2e/test_glm54_sync_config.py"
   - "tests/e2e/models/deepseek_v41_flash/test_sync_camp2p_npu.py"
   - "tests/e2e/models/deepseek_v41_flash/test_gpu.py"
   - "tests/e2e/models/deepseek_v41_flash/gpu_config.py"
@@ -153,7 +156,8 @@ each pod holding FFN ranks runs one `torchrun` node, and every pod stops its
 service ranks before any pod stops Attention, as on one host.
 
 The two NPU multi-pod entries and older dedicated FFN/DSpark callers retain
-their legacy path. Remaining legacy CLI scenario configuration is NPU-only.
+their legacy path; the GLM-5.4 two-node entry also uses that retained path.
+Remaining legacy CLI scenario configuration is NPU-only.
 Three opt-in DSpark core Cases add same-topology eager, graph and PD+graph
 comparisons. Their model-owned orchestration runs each reference and target as
 a separate deployment through the shared executor;
@@ -341,6 +345,26 @@ liveness. Earlier A5 failures with DBO disabled are recorded in the
 [profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-8-or-16-npus).
 These profiles do not gate answer correctness. The eight-device MXFP8
 4A4F profile and the async concurrent completion tests check exact answers.
+
+The GLM-5.4 retained NPU multi-pod entry is the two-node 8A8F deployment:
+Attention DP8/TP1 and FFN DP8/TP1 with synchronous CAMP2P, gate on FFN, eager
+or `FULL_DECODE_ONLY` ACL Graph. Each node runs the same in-pod runner with
+layout `8A0F,0A8F`; FFN starts first and the runner checks only FFN process
+liveness before starting Attention, whose endpoint provides readiness. The
+Attention leader executes the small GSM8K request gate and the runner owns
+startup, readiness and cleanup. The Graph profile uses the recipe capture sizes
+`[8,16,32,64,128]`. The retained runner disables cross-node MRV2 execution
+evidence, so the Graph E2E does not by itself prove Graph replay; device
+qualification retains both A-role and F-role capture/replay logs separately.
+The [configuration check](../../../tests/e2e/test_glm54_sync_config.py) covers
+scenario, runner argv/environment and, when the target stack and
+`AFD_NPU_E2E_MODEL` are available, a fresh-process `EngineArgs` config resolution
+for both checkpoint architecture forms and A/F roles; it is not device evidence.
+The scenario environment sets `VLLM_PLUGINS=ascend,ascend_model,afd` so the
+native GLM registrations resolve before the AFD role rewrite. Full GSM8K remains
+additional accuracy evidence. The current-head device qualification is tracked in
+the [two-node recipe](../../../recipe/npu/CAMP2pAFDConnector/glm_5_4/README.md);
+the historical results in `docs/support.md` retain their earlier head.
 
 The [four-card 950DT selection](../../../tests/e2e/README.md#four-card-ascend-950dt)
 adds local coverage beyond the four-case NPU gate. It runs seven V2-Lite
