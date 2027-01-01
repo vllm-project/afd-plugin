@@ -24,7 +24,6 @@ from vllm.model_executor.layers import fused_moe  # noqa: E402
 from afd_plugin.config import DEEPEP_M2N_CONNECTOR, AFDConfig  # noqa: E402
 from afd_plugin.model_executor.ffn import remote  # noqa: E402
 from afd_plugin.model_executor.models import qwen3_moe as adapter  # noqa: E402
-from tests.unit.fakes.connector import install_proxy_context  # noqa: E402
 from tests.unit.fakes.model_layers import stage_type as _stage_type  # noqa: E402
 from tests.unit.fakes.platform import use_cpu_moe_factory  # noqa: E402
 from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
@@ -240,9 +239,8 @@ def test_deepep_m2n_attention_owns_only_the_native_gate(
     [
         (DEEPEP_M2N_ATTENTION, 1, False),
         (DEEPEP_M2N_ATTENTION, 2, True),
-        (AFDConfig(role="attention"), 2, False),
     ],
-    ids=["m2n-tp1", "m2n-tp2", "p2p-tp2"],
+    ids=["m2n-tp1", "m2n-tp2"],
 )
 def test_attention_tp_ranks_send_their_own_slice_only_with_routes(
     monkeypatch: pytest.MonkeyPatch,
@@ -268,33 +266,6 @@ def test_attention_tp_ranks_send_their_own_slice_only_with_routes(
     )
 
     assert layer.mlp.is_sequence_parallel is sequence_parallel
-
-
-def test_attention_moe_with_ffn_gate_sends_hidden_states_only(
-    monkeypatch: pytest.MonkeyPatch,
-    cuda_construction_env,
-) -> None:
-    """With the gate on the FFN, the MoE forward sends only the hidden states.
-
-    Why: the FFN role runs its own native gate and experts on them.
-    """
-    events: list[tuple] = []
-    install_proxy_context(monkeypatch, events, stage_idx=0)
-    layer = _make_layer(
-        monkeypatch,
-        role="attention",
-        layer_idx=3,
-        vllm_config=cuda_construction_env,
-    )
-    hidden_states = torch.ones((2, 16))
-
-    output = layer.mlp(hidden_states)
-
-    assert [event[0] for event in events] == ["send", "yield", "recv"]
-    assert events[0][2].metadata.layer_idx == 3
-    assert torch.equal(events[0][1], hidden_states)
-    assert events[0][3] == {}
-    assert torch.equal(output, hidden_states * 0.25)
 
 
 @pytest.mark.parametrize(
@@ -585,11 +556,6 @@ def test_attention_causal_lm_reports_its_remote_moe_blocks_as_native(
     ("is_cuda", "afd_config", "message"),
     [
         (False, AFDConfig(), "CUDA only"),
-        (
-            True,
-            AFDConfig(compute_gate_on_attention=True),
-            "compute_gate_on_attention=false",
-        ),
     ],
 )
 def test_unsupported_modes_fail_closed(

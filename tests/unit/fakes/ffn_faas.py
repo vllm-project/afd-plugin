@@ -72,31 +72,6 @@ def write_v4_checkpoint(root: Path, *, layers: int = 2, experts: int = 4) -> Pat
     return root
 
 
-# The shape of Qwen/Qwen3-30B-A3B's config.json (no shared-expert field).
-QWEN3_30B_A3B_CONFIG = {
-    "architectures": ["Qwen3MoeForCausalLM"],
-    "model_type": "qwen3_moe",
-    "torch_dtype": "bfloat16",
-    "hidden_size": 2048,
-    "num_hidden_layers": 48,
-    "num_experts": 128,
-    "num_experts_per_tok": 8,
-    "moe_intermediate_size": 768,
-    "decoder_sparse_step": 1,
-    "mlp_only_layers": [],
-    "norm_topk_prob": True,
-}
-
-
-def write_qwen3_checkpoint(root: Path, **overrides) -> Path:
-    """A Qwen3 MoE ``config.json`` only; ``None`` values remove a key."""
-    root.mkdir(parents=True, exist_ok=True)
-    config = {**QWEN3_30B_A3B_CONFIG, **overrides}
-    config = {key: value for key, value in config.items() if value is not None}
-    (root / "config.json").write_text(json.dumps(config))
-    return root
-
-
 class HostBackend:
     """Exercise host ownership rules, without simulating device completion."""
 

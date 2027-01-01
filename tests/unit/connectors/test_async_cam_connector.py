@@ -42,18 +42,6 @@ def _vllm_config(**kwargs):
     return cam_vllm_config(dtype=torch.bfloat16, **kwargs)
 
 
-class _FakeTensorLike:
-    def __init__(self, name, *, shape=None, device="npu:0"):
-        self.name = name
-        self.shape = shape
-        self.device = device
-
-    def __getitem__(self, item):
-        start = "" if item.start is None else item.start
-        stop = "" if item.stop is None else item.stop
-        return f"{self.name}[{start}:{stop}]"
-
-
 def test_async_extra_info_rejects_unknown_and_invalid_fields():
     with pytest.raises(ValueError, match="unknown AFD async connector_extra_config"):
         AFDAsyncExtraInfo.from_mapping({"core_num": 8})

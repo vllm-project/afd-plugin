@@ -22,12 +22,12 @@ BASELINE_ROLE = "baseline"
 ROLE_KINDS = (ATTENTION_ROLE, FFN_ROLE)
 
 ASYNC_AFD_CONNECTOR = "CAMAsyncAFDConnector"
-# docs/gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md:88 - the synchronous connectors
-# rendezvous at the first FFN rank. The async CAM connector rendezvous at the
-# Attention side instead (tools/itask/launch_dsv4_afd_cross_node.sh). DeepEP M2N
-# puts FFN ranks first, so its world rank 0 (the gloo store) is the first FFN rank.
+# The synchronous connectors rendezvous at the first FFN rank: DeepEP M2N puts
+# the FFN ranks first, so its world rank 0 (the gloo store) is the first FFN
+# rank. The async CAM connector rendezvous at the Attention side instead
+# (see afd_plugin/connectors/npu/async_cam.py and
+# docs/npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md).
 RENDEZVOUS_ROLE_BY_CONNECTOR = {
-    "P2pNcclAFDConnector": FFN_ROLE,
     "DeepEPM2NAFDConnector": FFN_ROLE,
     "CAMP2pAFDConnector": FFN_ROLE,
     ASYNC_AFD_CONNECTOR: ATTENTION_ROLE,
@@ -166,11 +166,6 @@ class Topology:
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> Topology:
         """Build a topology from a ``configure_scenario``-populated namespace."""
-        connector = args.afd_connector or (
-            "CAMP2pAFDConnector"
-            if args.device_backend == "npu"
-            else "P2pNcclAFDConnector"
-        )
         return cls(
             attention=RoleTopology(
                 ranks=args.num_attention_ranks,
@@ -180,7 +175,7 @@ class Topology:
                 ranks=args.num_ffn_ranks,
                 tp_size=args.ffn_tp_size or args.tp_size,
             ),
-            connector=connector,
+            connector=args.afd_connector or "CAMP2pAFDConnector",
             baseline=args.baseline,
         )
 

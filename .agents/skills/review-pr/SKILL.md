@@ -71,7 +71,7 @@ untrusted fork code, imports, tests, builds, or hooks on the reviewer host.
 ### 2. Build the diff census and route via frozen design docs
 
 Group changed files into production code, tests, docs, config/recipes, build/CI,
-`.agents/skills/**`, and vendored artifacts (`afd_plugin/connectors/npu/bin/**`).
+`.agents/skills/**`, and vendored binaries/artifacts.
 Compare PR title/body claims against the live diff; flag unrelated scope or
 unexplained generated files.
 
@@ -143,10 +143,10 @@ Check these AFD-specific failure classes whenever applicable:
   CI). NPU has no in-repo CI: require author/manual evidence per
   [`tests/npu/README.md`](../../../tests/npu/README.md) and never simulate
   device evidence.
-- **Vendored binaries & skill drift:** additions under
-  `afd_plugin/connectors/npu/bin/**` are pre-commit-excluded and require source,
-  version, and CANN justification. Changes affecting commands, pins, paths, or
-  gates must keep `.agents/skills/**` accurate.
+- **Vendored binaries & skill drift:** new vendored binary artifacts (`.run`,
+  `.whl`, archives, or datasets) require source, version, and necessity
+  justification. Changes affecting commands, pins, paths, or gates must keep
+  `.agents/skills/**` accurate.
 - **Subtraction pass:** when a diff adds helpers, fallbacks, compatibility
   branches, or abstractions, check whether each can be deleted, merged, moved,
   or inlined.
@@ -224,8 +224,8 @@ user asks to identify or request owner reviewers, follow
 
 - `run-e2e` — run GPU/NPU E2E gates when active hardware evidence is needed.
 - `adapt-model` — author workflow for adding a new model family.
-- `upgrade-gpu-version` / `upgrade-npu` / `maintain-vllm-main` — pinned-ref and
+- `upgrade-vllm` / `maintain-vllm-main` — pinned-ref and
   rolling upstream upgrade workflows.
 - `upgrade-layered-gmm-ops` — replaying A3 layered GMM changes onto ops-transformer.
-- `deploy-afd-k8s` / `run-vllm-bench-k8s` / `deploy-dsv4-flash-async` — recipe
+- `deploy-afd-k8s` / `run-vllm-bench-k8s` / `deploy-dsv4-flash-mega` — recipe
   deployment and benchmark workflows.

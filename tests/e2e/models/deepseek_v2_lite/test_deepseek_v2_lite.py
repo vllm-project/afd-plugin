@@ -16,36 +16,28 @@ from tests.conftest import (
     preserve_environment_variable,
     run_case_entry,
 )
-from tests.e2e.environment import model_case_command
+from tests.e2e.environment import model_case_command, required_env
 from tests.e2e.models.deepseek_v2_lite.cases import (
     DEEPEP_M2N_FFN_SERVICE_SCENARIOS,
     DEEPEP_M2N_NCCL_SCENARIOS,
     DEEPEP_M2N_SCENARIOS,
-    V2_SINGLE_RANK_SCENARIOS,
     stable_ids,
 )
 
 GSM8K_DATASET_ID = "openai/gsm8k"
 GSM8K_DATASET_CONFIG = "main"
 DEEPSEEK_V2_LITE_REPO_ID = "deepseek-ai/DeepSeek-V2-Lite"
-# CI selects exact node IDs (E2E-INV-007). GPU uses the V2 cases for the
-# shared 2A2F coverage; NPU retains its existing scenario IDs and now runs
-# every case on native Ascend MRV2 through the shared harness.
+# CI selects exact node IDs (E2E-INV-007). On GPU this is only the native
+# baseline; the AFD cases are the DeepEP M2N families below. NPU runs every case
+# on native Ascend MRV2 through the shared harness.
 SCENARIOS = stable_ids(os.environ.get("AFD_E2E_BACKEND", "gpu"))
-
-
-def _required_env(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        raise RuntimeError(f"{name} must be set")
-    return value
 
 
 def prepare_e2e_assets() -> None:
     """Ensure GSM8K and DeepSeek-V2-Lite are available for the runner."""
     download_dataset(GSM8K_DATASET_ID, GSM8K_DATASET_CONFIG)
 
-    backend = _required_env("AFD_E2E_BACKEND")
+    backend = required_env("AFD_E2E_BACKEND")
     if backend == "gpu":
         env_name = "AFD_GPU_E2E_MODEL"
     elif backend == "npu":
@@ -70,17 +62,14 @@ def build_runner_command(scenario: str, gsm8k_output_path: Path) -> list[str]:
         "tests.e2e.models.deepseek_v2_lite.cases",
         scenario,
         gsm8k_output_path,
-        backend=_required_env("AFD_E2E_BACKEND"),
-        default_devices=("0", "1")
-        if scenario in V2_SINGLE_RANK_SCENARIOS
-        else ("0", "1", "2", "3"),
+        backend=required_env("AFD_E2E_BACKEND"),
     )
 
 
 @pytest.fixture(scope="module", autouse=True)
 def _prepare_e2e_assets() -> Iterator[None]:
     """Prepare shared E2E assets once for this test module."""
-    backend = _required_env("AFD_E2E_BACKEND")
+    backend = required_env("AFD_E2E_BACKEND")
     if backend == "gpu":
         model_env_name = "AFD_GPU_E2E_MODEL"
     elif backend == "npu":

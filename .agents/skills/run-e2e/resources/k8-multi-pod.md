@@ -5,9 +5,10 @@ layout splits Attention and FFN ranks across more than one pod — optionally
 spread across nodes, for a genuine cross-node fabric test — rather than
 running everything in one process on one machine.
 
-This walkthrough uses the model-owned DeepSeek-V2-Lite GPU entry. Select the
-appropriate model module, local checkpoint and PVC for another existing suite;
-do not infer model selection from the shared coordinator.
+This walkthrough uses the model-owned Qwen3 MoE DeepEP M2N entry, the GPU suite
+with multi-pod cases. Select the appropriate model module, local checkpoint and
+PVC for another suite; do not infer model selection from the shared
+coordinator.
 
 ## How it works
 
@@ -64,6 +65,9 @@ container exit code and acceptance through its run record.
   yourself, as the Job template below does.
 - `kubectl` configured against the target namespace/context, with rights to
   create/delete Services and Jobs.
+- RDMA between the pods, which DeepEP M2N uses to dispatch across them: add
+  your cluster's RDMA device resource and the `IPC_LOCK` capability to the
+  container below.
 
 ## Choose a pod layout
 
@@ -94,13 +98,13 @@ set -a   # envsubst reads the environment, so these must be exported
 JOB_NAME=afd-e2e-run
 NAMESPACE=afd-e2e
 IMAGE=<registry>/afd-plugin-e2e:<tag>
-SCENARIO=afd-graph-2a2f
+SCENARIO=afd-deepep-m2n-graph-2a2f
 POD_LAYOUT=2A0F,0A2F
 NUM_PODS=$(($(tr -cd ',' <<<"$POD_LAYOUT" | wc -c) + 1))   # entry count of POD_LAYOUT
 RUN_ID=$(date +%s)
 MODEL=/models   # local checkpoint root on the pre-warmed model PVC
 GSM8K_OUTPUT_PATH=/work/gsm8k-results
-MODEL_PVC=deepseek-v2-lite-weights
+MODEL_PVC=qwen3-30b-a3b-weights
 GPUS_PER_POD=2
 CPU_REQUEST=${CPU_REQUEST:-16}
 CPU_LIMIT=${CPU_LIMIT:-32}
@@ -160,7 +164,7 @@ spec:
           args:
             - python
             - -m
-            - tests.e2e.models.deepseek_v2_lite.cases
+            - tests.e2e.models.qwen3_moe.cases
             - multi-pod
             - --scenario
             - ${SCENARIO}
@@ -256,11 +260,9 @@ The pytest entries enforce that requirement through `run_case_entry()`.
 `GSM8K_OUTPUT_PATH` is the run root: role logs and `run.json` are written there,
 with evaluator artifacts under `evaluation/`.
 
-The 16 GPU multi-pod entries retain workload, liveness and cleanup
-checks. They do not collect cross-pod graph/DBO/Hash execution evidence. Qwen3
-DeepEP M2N uses `tests.e2e.models.qwen3_moe.cases multi-pod`, its declared
-role-split/interleaved layouts and 100-sample workload; its connector runtime must already
-be available. Its `afd-deepep-m2n-faas-*` scenarios run the FFN role on the
+The 12 GPU multi-pod entries retain workload, liveness and cleanup checks, with
+100 GSM8K samples each. They do not collect cross-pod graph/DBO execution
+evidence. The `afd-deepep-m2n-faas-*` scenarios run the FFN role on the
 standalone FFN service. Cross-pod dispatch uses the NICs NCCL picks per GPU; on
 RoCE whose rails are separate, unrouted subnets, pin every rank to one shared
 rail with `--pod-env NCCL_IB_HCA==<device>:1` (see the

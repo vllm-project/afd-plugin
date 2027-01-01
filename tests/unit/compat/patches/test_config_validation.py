@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import types
 from types import SimpleNamespace
@@ -21,6 +22,9 @@ from afd_plugin.validation import (
     VLLM_ASCEND_XLITE_WORKER_FQCN,
     VLLM_GPU_WORKER_FQCN,
 )
+from tests.unit.fakes.platform import install_a3_vendors
+
+pytestmark = pytest.mark.usefixtures("afd_vendor")
 
 
 def _install_fake_vllm_config(monkeypatch):
@@ -262,6 +266,9 @@ def _install_fake_npu_config(monkeypatch):
         )
         config.compilation_config = SimpleNamespace(
             pass_config=SimpleNamespace(enable_sp=engine_args.enable_sp),
+        )
+        config.vendor_order = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(
+            os.pathsep
         )
         config.fail_update = engine_args.fail_update
         config.__post_init__()
@@ -539,6 +546,19 @@ def test_config_validation_npu_outcome(
     assert args.all2all_backend == "allgather_reducescatter"
     if keeps_dbo:
         assert cfg.post_init_backend == "deepep_low_latency"
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_a3_vendor_order_at_engine_config_creation(monkeypatch, afd_vendor, active):
+    _install_fake_npu_config(monkeypatch)
+    native = install_a3_vendors(monkeypatch, afd_vendor)
+    _load_patch_module()
+    cfg = _engine_args(active=active, enable_dbo=False).create_engine_config()
+    assert cfg.vendor_order == (
+        [native, str(afd_vendor), "/flashinfer", "/override", "/old" + native]
+        if active
+        else ["/override", native]
+    )
 
 
 def test_config_validation_restores_npu_snapshot_when_platform_update_fails(

@@ -17,6 +17,7 @@ M2N suite and `test_ffn_faas_gpu.py` on four H100 GPUs
 | `test_capture_edges.py` | pytest, 1 GPU, `cuda-bindings` | The launch-started capture edge (`capture_edges.py`, used by `combine_sm_handoff`): added to the capturing stream, kept across an event wait, consumed by the gate kernel so the stream can allocate, and the graph replays correctly |
 | `deepep_m2n_harness.py` | - | Multi-process harness: rank spawning, deterministic inputs, references, checks, scenarios, and benchmark scenarios |
 | `test_attention_routing.py` | pytest, 1+ GPU, vLLM | Bit-for-bit parity between AFD's Attention-side CUDA MoE output and native vLLM across DeepSeek-V2, Qwen3 MoE, and Qwen3.5/3.6; vLLM's `require_decomposed_backend` keeps the native kernel modular on every GPU |
+| `test_experts_shell_gpu.py` | pytest, 1 GPU, vLLM, safetensors | Bit-for-bit parity between `AFDFFNExpertsModel` expert views and role-aware FFN CausalLM models loaded through vLLM's `DefaultModelLoader` |
 | `test_ffn_faas_gpu.py` | pytest, 4 SM90+ GPUs, safetensors | End-to-end GPU smoke test for `torchrun -m afd_plugin.ffn_faas serve --backend gpu-deepep-m2n` against synthetic Attention ranks, including eager, CUDA graph, `/stop`, and peer-crash teardown |
 | `test_async_gpu.py` | pinned CUDA vLLM/Torch, NVSHMEM 3.4.5, up to 4 NVLink GPUs | Ten transport/startup cases plus four missing-reply deadline cases: stages, replay, bounded header memory, mapping, precision and independent producers |
 | `run_async_gpu_multinode.py` | CUDA/NVSHMEM extension, two nodes with two GPUs each | The same affine oracle over remote RMA: graph counters, precision, independent producers and collective close |
@@ -166,7 +167,11 @@ The model-level E2E cases (`afd-deepep-m2n-*`, Qwen3-30B-A3B with GSM8K) are in
 - A failing rank's traceback appears in the assertion message, prefixed with
   its world rank and role. With `-s`, each rank also prints its metrics
   (worst errors and timings).
-- A skip means too few visible GPUs or a GPU older than SM90.
+- A skip means too few visible GPUs, a GPU older than the suite's minimum
+  compute capability (SM90 for `test_deepep_m2n_gpu.py`, SM80 for
+  `test_deepep_m2n_nccl_gpu.py`, or SM89 for that suite's FP8 cases), or
+  missing optional support (DeepGEMM cases where vLLM does not support
+  DeepGEMM, or `combine_sm_handoff` cases under `nixl_afd`).
 - Each run is killed after 900 seconds (`RANK_TIMEOUT_S`); ranks still alive
   then are reported as timed out. A timeout usually means a rank did not reach
   a collective, for example after a failed peer. The first run on a node can

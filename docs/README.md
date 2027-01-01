@@ -9,7 +9,7 @@
 
 | Backend | Connector guides | Standalone FFN service |
 | --- | --- | --- |
-| CUDA | [NCCL P2P](gpu/NCCL_P2P_CONNECTOR_USER_GUIDE.md), [DeepEP M2N](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md) | [Standalone GPU FFN](gpu/STANDALONE_FFN_SERVICE.md) |
+| CUDA | [DeepEP M2N](gpu/DEEPEP_M2N_CONNECTOR_USER_GUIDE.md) | [Standalone GPU FFN](gpu/STANDALONE_FFN_SERVICE.md) |
 | Ascend NPU | [CAMP2P](npu/CAM_P2P_CONNECTOR_USER_GUIDE.md), [CAM async](npu/CAM_ASYNC_CONNECTOR_USER_GUIDE.md), [CAM async Mega (A5)](npu/CAM_ASYNC_MEGA_CONNECTOR_USER_GUIDE.md) | [Standalone CAM FFN](npu/STANDALONE_FFN_SERVICE.md) |
 
 ## Source of truth

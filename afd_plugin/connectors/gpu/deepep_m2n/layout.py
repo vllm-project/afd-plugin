@@ -7,11 +7,10 @@ Adapted from FastAFD ``python/minisgl/moe/deepep_m2n_union.py`` (``3c71619``).
 DeepEP treats the union of Attention and FFN ranks as one symmetric EP group
 in which every rank owns ``experts_per_rank`` experts. FastAFD orders the
 union ``[Attention.., FFN..]`` and remaps real expert ids by an offset. The
-plugin orders the AFD role world FFN first (``[F0.., A0..]``, as the P2P
-connector does), so FFN rank ``g`` owns real experts
-``[g * E_local, (g + 1) * E_local)``. afdEP-comm gives Attention ranks the
-empty expert blocks DeepEP needs (``afdep.Config.logical_experts``); routing
-never selects them.
+plugin orders the AFD role world FFN first (``[F0.., A0..]``), so FFN rank
+``g`` owns real experts ``[g * E_local, (g + 1) * E_local)``. afdEP-comm gives
+Attention ranks the empty expert blocks DeepEP needs
+(``afdep.Config.logical_experts``); routing never selects them.
 
 The transport world (``plan_transport_layout``) holds the same ranks in
 physical order: NVLink domain by domain, as DeepEP numbers ranks, with each
