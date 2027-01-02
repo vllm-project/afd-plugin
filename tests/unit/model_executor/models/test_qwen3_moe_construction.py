@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -17,7 +18,7 @@ else:
     nn = torch.nn
 pytest.importorskip("vllm")
 from torch import nn  # noqa: E402
-from vllm.config import CompilationMode, set_current_vllm_config  # noqa: E402
+from vllm.config import set_current_vllm_config  # noqa: E402
 from vllm.distributed import parallel_state  # noqa: E402
 from vllm.model_executor.layers import fused_moe  # noqa: E402
 
@@ -28,42 +29,7 @@ from tests.unit.fakes.model_layers import stage_type as _stage_type  # noqa: E40
 from tests.unit.fakes.platform import use_cpu_moe_factory  # noqa: E402
 from tests.unit.fakes.vllm_config import attention_moe_vllm_config  # noqa: E402
 
-NATIVE_MOE_BLOCK = adapter.native.Qwen3MoeSparseMoeBlock
-
-
-@pytest.fixture
-def construction_env(monkeypatch: pytest.MonkeyPatch):
-    calls: dict[str, list[str]] = {
-        "attention": [],
-        "gate": [],
-        "moe": [],
-        "norm": [],
-    }
-
-    def bind(stage_type):
-        return lambda *args, **kwargs: stage_type(calls, *args, **kwargs)
-
-    monkeypatch.setattr(
-        adapter.native,
-        "Qwen3MoeAttention",
-        bind(_stage_type("attention")),
-    )
-    monkeypatch.setattr(
-        adapter.native,
-        "Qwen3MoeSparseMoeBlock",
-        bind(_stage_type("moe")),
-    )
-    monkeypatch.setattr(adapter.native, "RMSNorm", bind(_stage_type("norm")))
-    monkeypatch.setattr(
-        adapter.native,
-        "GateLinear",
-        bind(_stage_type("gate")),
-    )
-    single_rank = SimpleNamespace(
-        world_size=1, rank_in_group=0, is_first_rank=True, is_last_rank=True
-    )
-    monkeypatch.setattr(parallel_state, "_PP", single_rank)
-    return calls
+NUM_LAYERS = 2
 
 
 def _model_config(
@@ -114,53 +80,86 @@ def _platform(*, is_cuda: bool, device_type: str = "cuda") -> SimpleNamespace:
     return SimpleNamespace(device_type=device_type, is_cuda=lambda: is_cuda)
 
 
-def _single_ep_rank() -> SimpleNamespace:
-    return SimpleNamespace(device_group=SimpleNamespace(size=lambda: 1))
+def _set_tp_size(monkeypatch: pytest.MonkeyPatch, tp_size: int) -> None:
+    group = SimpleNamespace(world_size=tp_size, rank_in_group=0)
+    monkeypatch.setattr(parallel_state, "_TP", group)
 
 
 @pytest.fixture
-def attention_moe_env(monkeypatch: pytest.MonkeyPatch):
-    """A real vLLM config and CUDA placement for the Attention MoE runners."""
+def attention_config(monkeypatch: pytest.MonkeyPatch):
+    """Config of a CUDA Attention rank whose vLLM model builds on CPU."""
     use_cpu_moe_factory(monkeypatch)
-    model_config = _model_config(layer_count=2).model_config
-    config = attention_moe_vllm_config(**vars(model_config))
-    monkeypatch.setattr(remote, "current_platform", _platform(is_cuda=True))
-    monkeypatch.setattr(adapter.native, "get_ep_group", _single_ep_rank)
-    monkeypatch.setattr(
-        adapter.native, "get_tensor_model_parallel_world_size", lambda: 1
+    single_rank = SimpleNamespace(
+        world_size=1,
+        rank_in_group=0,
+        is_first_rank=True,
+        is_last_rank=True,
+        device_group=SimpleNamespace(size=lambda: 1),
+    )
+    monkeypatch.setattr(parallel_state, "_PP", single_rank)
+    monkeypatch.setattr(parallel_state, "_EP", single_rank)
+    _set_tp_size(monkeypatch, 1)
+    for module in (adapter, remote):
+        monkeypatch.setattr(module, "current_platform", _platform(is_cuda=True))
+    # vLLM's attention backend needs a GPU.
+    attention = partial(_stage_type("attention"), {"attention": []})
+    monkeypatch.setattr(adapter.native, "Qwen3MoeAttention", attention)
+    hf_config = _model_config(layer_count=NUM_LAYERS).model_config.hf_config
+    config = attention_moe_vllm_config(
+        hf_config=hf_config, hf_text_config=hf_config, head_dtype=torch.float32
     )
     with set_current_vllm_config(config):
         yield config
 
 
-@pytest.fixture
-def cuda_construction_env(
-    monkeypatch: pytest.MonkeyPatch, construction_env, attention_moe_env
-):
-    """Stand-in native stages, except vLLM's MoE block with real runners."""
-    monkeypatch.setattr(adapter.native, "Qwen3MoeSparseMoeBlock", NATIVE_MOE_BLOCK)
-    return attention_moe_env
-
-
-def _make_layer(vllm_config) -> adapter.AFDQwen3MoeDecoderLayer:
-    return adapter.AFDQwen3MoeDecoderLayer(vllm_config, "model.layers.5")
-
-
-def test_attention_moe_block_owns_only_the_native_gate(cuda_construction_env) -> None:
-    """vLLM's MoE block owns only the native gate, at mlp.gate.weight.
+def test_attention_builds_vllm_model_with_weightless_remote_experts(
+    attention_config,
+) -> None:
+    """Attention builds vLLM's whole model; only the experts are remote: they
+    hold no weights and register like native MoE layers.
 
     Why: Attention routes with the checkpoint's gate; FFN owns every expert.
     """
-    layer = _make_layer(cuda_construction_env)
+    model = adapter.AFDQwen3MoeForCausalLM(vllm_config=attention_config)
 
-    assert isinstance(layer.mlp, NATIVE_MOE_BLOCK)
-    assert set(dict(layer.named_parameters())) == {
-        "self_attn.weight",
-        "mlp.gate.weight",
-        "input_layernorm.weight",
-        "post_attention_layernorm.weight",
+    assert set(dict(model.named_parameters())) == {
+        "model.embed_tokens.weight",
+        "model.norm.weight",
+        "lm_head.weight",
+        *(
+            f"model.layers.{layer_idx}.{name}.weight"
+            for layer_idx in range(NUM_LAYERS)
+            for name in (
+                "self_attn",
+                "mlp.gate",
+                "input_layernorm",
+                "post_attention_layernorm",
+            )
+        ),
     }
-    assert list(layer.mlp.experts.buffers()) == []
+    assert [list(experts.buffers()) for experts in model.moe_layers] == [[], []]
+    assert model.num_logical_experts == model.num_local_physical_experts == 8
+    assert model.get_experts_layer_indices() == (0, 1)
+
+
+def test_attention_loads_every_checkpoint_weight_but_the_experts(
+    attention_config,
+) -> None:
+    """vLLM's loader fills every Attention parameter and skips the experts.
+
+    Why: the remote experts hold no weights, so an expert weight that reached
+    them would fail the load.
+    """
+    model = adapter.AFDQwen3MoeForCausalLM(vllm_config=attention_config)
+    parameters = dict(model.named_parameters())
+    weights = {name: torch.rand(value.shape) for name, value in parameters.items()}
+    expert = "model.layers.0.mlp.experts.0.gate_proj.weight"
+
+    loaded = model.load_weights([(expert, torch.rand(16, 16)), *weights.items()])
+
+    assert loaded == set(weights)
+    for name, value in parameters.items():
+        assert torch.equal(value, weights[name]), name
 
 
 @pytest.mark.parametrize(
@@ -168,21 +167,21 @@ def test_attention_moe_block_owns_only_the_native_gate(cuda_construction_env) ->
 )
 def test_attention_tp_ranks_send_their_own_slice(
     monkeypatch: pytest.MonkeyPatch,
-    cuda_construction_env,
+    attention_config,
     tp_size: int,
     sequence_parallel: bool,
 ) -> None:
-    """At Attention TP > 1 the MoE block is sequence-parallel.
+    """At Attention TP > 1 every MoE block is sequence-parallel.
 
     Why: TP peers hold the same tokens, so each must send a disjoint slice.
     """
-    monkeypatch.setattr(
-        adapter.native, "get_tensor_model_parallel_world_size", lambda: tp_size
-    )
+    _set_tp_size(monkeypatch, tp_size)
 
-    layer = _make_layer(cuda_construction_env)
+    model = adapter.AFDQwen3MoeForCausalLM(vllm_config=attention_config)
 
-    assert layer.mlp.is_sequence_parallel is sequence_parallel
+    assert [layer.mlp.is_sequence_parallel for layer in model.model.layers] == [
+        sequence_parallel
+    ] * NUM_LAYERS
 
 
 @pytest.mark.parametrize(
@@ -193,30 +192,28 @@ def test_attention_tp_ranks_send_their_own_slice(
     ],
     ids=["built", "native-error"],
 )
-def test_attention_moe_restores_vllm_experts_factory(
+def test_attention_restores_vllm_experts_factory(
     monkeypatch: pytest.MonkeyPatch,
-    cuda_construction_env,
+    attention_config,
     tp_size: int,
     outcome,
 ) -> None:
-    """vLLM's experts factory is restored after the Attention MoE block,
-    also when its constructor raised.
+    """vLLM's experts factory is restored after the Attention model, also when
+    vLLM's constructor raised.
 
     Why: models built later in the process need vLLM's experts.
     """
-    monkeypatch.setattr(
-        adapter.native, "get_tensor_model_parallel_world_size", lambda: tp_size
-    )
+    _set_tp_size(monkeypatch, tp_size)
 
     with outcome:
-        _make_layer(cuda_construction_env)
+        adapter.AFDQwen3MoeForCausalLM(vllm_config=attention_config)
 
     assert adapter.native.FusedMoEFactory is fused_moe.FusedMoEFactory
 
 
-def test_attention_moe_refuses_a_replaced_experts_factory(
+def test_attention_refuses_a_replaced_experts_factory(
     monkeypatch: pytest.MonkeyPatch,
-    cuda_construction_env,
+    attention_config,
 ) -> None:
     """Attention refuses to swap qwen3_moe.FusedMoEFactory once it is not vLLM's.
 
@@ -225,33 +222,11 @@ def test_attention_moe_refuses_a_replaced_experts_factory(
     monkeypatch.setattr(adapter.native, "FusedMoEFactory", lambda **kwargs: None)
 
     with pytest.raises(RuntimeError, match="already replaced"):
-        _make_layer(cuda_construction_env)
-
-
-def test_model_builds_its_layers_with_remote_experts(
-    monkeypatch: pytest.MonkeyPatch,
-    cuda_construction_env,
-) -> None:
-    """Every MoE layer of the Attention model has its gate and no expert weights.
-
-    Why: the FFN owns the experts; native layers would load them here too.
-    """
-    cuda_construction_env.compilation_config.mode = CompilationMode.NONE
-    monkeypatch.setattr(adapter, "current_platform", _platform(is_cuda=True))
-    monkeypatch.setattr(adapter.native, "VocabParallelEmbedding", nn.Identity)
-
-    model = adapter.AFDQwen3MoeModel(vllm_config=cuda_construction_env)
-
-    assert model.get_experts_layer_indices() == (0, 1)
-    assert {name for name, _ in model.named_parameters() if ".mlp." in name} == {
-        "layers.0.mlp.gate.weight",
-        "layers.1.mlp.gate.weight",
-    }
+        adapter.AFDQwen3MoeForCausalLM(vllm_config=attention_config)
 
 
 def test_routed_experts_shell_builds_only_native_moe_blocks(
     monkeypatch: pytest.MonkeyPatch,
-    construction_env,
 ) -> None:
     vllm_config = _model_config(layer_count=2)
     vllm_config.additional_config = {
@@ -261,11 +236,11 @@ def test_routed_experts_shell_builds_only_native_moe_blocks(
             "compute_gate_on_attention": True,
         }
     }
+    calls: dict[str, list[str]] = {"moe": []}
     built_blocks: list[nn.Module] = []
-    base_moe = adapter.native.Qwen3MoeSparseMoeBlock
 
     def make_moe(*args, **kwargs):
-        block = base_moe(*args, **kwargs)
+        block = _stage_type("moe")(calls, *args, **kwargs)
         block.experts = SimpleNamespace(routed_experts=object())
         built_blocks.append(block)
         return block
@@ -278,7 +253,7 @@ def test_routed_experts_shell_builds_only_native_moe_blocks(
         prefix="draft",
     )
 
-    assert construction_env["moe"] == [
+    assert calls["moe"] == [
         "draft.model.layers.0.mlp",
         "draft.model.layers.1.mlp",
     ]
@@ -303,45 +278,10 @@ def test_routed_experts_shell_builds_only_native_moe_blocks(
     )
 
 
-def test_attention_causal_lm_reports_its_remote_moe_blocks_as_native(
-    monkeypatch: pytest.MonkeyPatch,
-    cuda_construction_env,
-) -> None:
-    """The Attention causal LM reports its MoE blocks through native metadata.
-
-    Why: the native constructor raises if it finds no native MoE block.
-    """
-    layer = _make_layer(cuda_construction_env)
-
-    class FakeAFDModel(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.layers = nn.ModuleList((layer,))
-            self.embed_tokens = nn.Embedding(128, 16)
-            self.make_empty_intermediate_tensors = lambda *args, **kwargs: None
-
-    class FakeLMHead(nn.Module):
-        def __init__(self, vocab_size, hidden_size, **kwargs) -> None:
-            super().__init__()
-            self.weight = nn.Parameter(torch.empty(vocab_size, hidden_size))
-
-    monkeypatch.setattr(
-        adapter,
-        "AFDQwen3MoeModel",
-        lambda **_kwargs: FakeAFDModel(),
-    )
-    monkeypatch.setattr(adapter.native, "ParallelLMHead", FakeLMHead)
-    monkeypatch.setattr(adapter.native, "LogitsProcessor", lambda *_args: object())
-
-    model = adapter.AFDQwen3MoeForCausalLM(vllm_config=cuda_construction_env)
-
-    assert model.moe_layers == [layer.mlp.experts]
-    assert model.num_moe_layers == 1
-    assert model.num_logical_experts == 8
-    assert model.num_local_physical_experts == 8
-
-
-def test_dense_layers_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "schedule", [{"mlp_only_layers": [3]}, {"decoder_sparse_step": 2}]
+)
+def test_dense_layers_fail_closed(monkeypatch: pytest.MonkeyPatch, schedule) -> None:
     """Every layer must be MoE.
 
     Why: the routed FFN runner serves MoE layers only, so a dense layer's MLP
@@ -351,7 +291,7 @@ def test_dense_layers_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(RuntimeError, match="every layer to be MoE"):
         adapter._validate_supported_config(
-            _model_config(layer_count=4, mlp_only_layers=[3]), AFDConfig()
+            _model_config(layer_count=4, **schedule), AFDConfig()
         )
 
 

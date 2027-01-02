@@ -6,14 +6,13 @@ Attention runs vLLM's Qwen3 MoE model, including the gate and the top-k, with
 remote experts; FFN builds only the experts (``AFDQwen3MoeRoutedExperts``).
 """
 
-from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
-import torch
 import torch.nn as nn
 from transformers import Qwen3MoeConfig
 from vllm.config import VllmConfig
 from vllm.model_executor.models import qwen3_moe as native
+from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
 
 from afd_plugin.config import AFDConfig, parse_afd_config
@@ -29,7 +28,6 @@ from afd_plugin.model_executor.ffn.remote import (
 )
 from afd_plugin.model_executor.models.model_utils import (
     AFDCausalLMHooks,
-    AFDModelHooks,
     reject_unsupported_features,
 )
 
@@ -79,63 +77,6 @@ def _validate_supported_config(
     )
 
 
-class AFDQwen3MoeDecoderLayer(native.Qwen3MoeDecoderLayer):
-    """vLLM's Qwen3 MoE decoder layer whose experts run on the FFN role."""
-
-    # Patch reason: native Qwen3 MoE builds its experts locally.
-    # Patch functionality: use_remote_experts_factory() sends the MoE block's
-    # experts factory call to build_expert().
-    # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.36.0, vllm/model_executor/models/qwen3_moe.py
-    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
-    # Delegation exception: Attention needs every module that vLLM's
-    # constructor builds, so it is not copied.
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        prefix: str = "",
-        is_fused_checkpoint_transposed: bool = False,
-        mrope_positions_factor: int = 4,
-    ) -> None:
-        # ### PATCH START: build the MoE block with remote experts.
-        def remote_experts(**kwargs: Any) -> "MoERunner":
-            for name in BUILD_EXPERT_FIXED_ARGS:
-                del kwargs[name]
-            return build_expert(vllm_config, **kwargs)
-
-        with use_remote_experts_factory(native, remote_experts):
-            super().__init__(
-                vllm_config,
-                prefix,
-                is_fused_checkpoint_transposed,
-                mrope_positions_factor,
-            )
-        # TP peers hold the same tokens; each sends only its slice.
-        if self.mlp.tp_size > 1:
-            self.mlp.is_sequence_parallel = True
-        # ### PATCH END: build the MoE block with remote experts.
-
-
-class AFDQwen3MoeModel(AFDModelHooks, native.Qwen3MoeModel):
-    """Native Qwen3 MoE model whose experts run on the FFN role."""
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        afd_config = parse_afd_config(vllm_config, validate=False)
-        _validate_supported_config(vllm_config, afd_config)
-        super().__init__(
-            vllm_config=vllm_config,
-            prefix=prefix,
-            decoder_layer_type=AFDQwen3MoeDecoderLayer,
-        )
-
-    def get_experts_layer_indices(self) -> tuple[int, ...]:
-        return tuple(
-            layer_idx
-            for layer_idx in range(self.config.num_hidden_layers)
-            if _is_moe_layer(self.config, layer_idx)
-        )
-
-
 def _build_qwen3_sparse_block(
     vllm_config: VllmConfig,
     _layer_idx: int,
@@ -161,91 +102,45 @@ class AFDQwen3MoeRoutedExperts(AFDFFNExpertsModel):
 
 
 class AFDQwen3MoeForCausalLM(AFDCausalLMHooks, native.Qwen3MoeForCausalLM):
-    """Qwen3 MoE causal LM wrapper for AFD CUDA execution."""
+    """vLLM's Qwen3 MoE causal LM whose routed experts run on the FFN role."""
 
-    # Patch reason: native Qwen3MoeForCausalLM has no model-class injection hook.
-    # Patch functionality: construct AFDQwen3MoeModel and keep the native
-    # lifecycle and MoE metadata.
+    model: native.Qwen3MoeModel
+
+    # Patch reason: native Qwen3 MoE builds and loads its routed experts locally.
+    # Patch functionality: while vLLM's constructor runs,
+    # use_remote_experts_factory() sends its experts factory calls to
+    # build_expert(). vLLM's loader then skips the experts' weights, and
+    # Attention TP peers, which hold the same tokens, each send only a slice.
     # Signature: matches upstream; no added parameters.
     # Upstream: vLLM v0.36.0, vllm/model_executor/models/qwen3_moe.py
     # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
+    # Delegation exception: Attention needs every module that vLLM's
+    # constructor builds, so it is not copied.
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        # ### PATCH START: avoid constructing the full native model first.
-        nn.Module.__init__(self)
-        # ### PATCH END: avoid constructing the full native model first.
-        config = vllm_config.model_config.hf_text_config
-        quant_config = vllm_config.quant_config
-        self.config = config
-        self.quant_config = quant_config
-        # Only perform the following mapping when Qwen3MoeMLP exists
-        # ### PATCH START: keep the inherited class mapping immutable.
-        self.packed_modules_mapping: dict[str, list[str]] = dict(
-            self.packed_modules_mapping
-        )
-        # ### PATCH END: keep the inherited class mapping immutable.
-        if getattr(config, "mlp_only_layers", []):
-            self.packed_modules_mapping["gate_up_proj"] = [
-                "gate_proj",
-                "up_proj",
-            ]
-        # ### PATCH START: inject the model with remote experts.
-        self.model = AFDQwen3MoeModel(
-            vllm_config=vllm_config,
-            prefix=native.maybe_prefix(prefix, "model"),
-        )
-        # ### PATCH END: inject the model with remote experts.
-        if native.get_pp_group().is_last_rank:
-            self.lm_head = native.ParallelLMHead(
-                config.vocab_size,
-                config.hidden_size,
-                quant_config=quant_config,
-                prefix=native.maybe_prefix(prefix, "lm_head"),
-            )
-            if self.config.tie_word_embeddings:
-                self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
-        else:
-            self.lm_head = native.PPMissingLayer()
-        self.logits_processor = native.LogitsProcessor(config.vocab_size)
-        self.make_empty_intermediate_tensors = (
-            self.model.make_empty_intermediate_tensors
-        )
+        afd_config = parse_afd_config(vllm_config, validate=False)
+        _validate_supported_config(vllm_config, afd_config)
 
-        # Set MoE hyperparameters
+        def remote_experts(**kwargs: Any) -> "MoERunner":
+            for name in BUILD_EXPERT_FIXED_ARGS:
+                del kwargs[name]
+            return build_expert(vllm_config, **kwargs)
 
-        self.moe_layers = []
-        example_layer = None
+        with use_remote_experts_factory(native, remote_experts):
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self.model.hf_to_vllm_mapper |= WeightsMapper(
+            orig_to_new_substr={".mlp.experts.": None}
+        )
         for layer in self.model.layers:
-            if isinstance(layer, native.PPMissingLayer):
-                continue
+            layer.mlp.is_sequence_parallel = layer.mlp.tp_size > 1
 
-            assert isinstance(layer, native.Qwen3MoeDecoderLayer)
-            if isinstance(layer.mlp, native.Qwen3MoeSparseMoeBlock):
-                example_layer = layer.mlp
-                self.moe_layers.append(layer.mlp.experts)
-
-        if example_layer is None:
-            raise RuntimeError("No Qwen3MoE layer found in the model.layers.")
-
-        self.num_moe_layers = len(self.moe_layers)
-        self.num_expert_groups = 1
-        self.num_shared_experts = 0
-        self.num_logical_experts = example_layer.n_logical_experts
-        self.num_physical_experts = example_layer.n_physical_experts
-        self.num_local_physical_experts = example_layer.n_local_physical_experts
-        self.num_routed_experts = example_layer.n_routed_experts
-        self.num_redundant_experts = example_layer.n_redundant_experts
-
-    # Patch reason: Attention builds no experts to load.
-    # Patch functionality: skip their checkpoint tensors; the native loader
-    # handles the rest unchanged.
-    # Signature: matches upstream; no added parameters.
-    # Upstream: vLLM v0.36.0, vllm/model_executor/models/qwen3_moe.py
-    # Commit: 770a0d5eab903ce8c34f7fd24334cb190dabae94
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        # ### PATCH START: leave the experts to the FFN role.
-        weights = (item for item in weights if ".mlp.experts." not in item[0])
-        # ### PATCH END: leave the experts to the FFN role.
-        return super().load_weights(weights)
+    # The inner model is vLLM's own, without AFD hooks; the Attention runner
+    # reads only this layer list.
+    def get_experts_layer_indices(self) -> tuple[int, ...]:
+        return tuple(
+            layer_idx
+            for layer_idx in range(self.config.num_hidden_layers)
+            if _is_moe_layer(self.config, layer_idx)
+        )
 
 
 __all__ = ["AFDQwen3MoeForCausalLM", "AFDQwen3MoeRoutedExperts"]
