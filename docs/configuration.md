@@ -1,5 +1,9 @@
 # AFD configuration
 
+> **A5 operator migration**  The legacy CANN Async Mega service and its
+> qualification commands apply to the upstream `b5454a3a` checkout. This branch
+> removes that native ABI. Framework integration is pending.
+
 Pass settings through vLLM `--additional-config` under the `afd` key. Omit
 `afd` to disable the plugin. When `--worker-cls` is omitted, AFD selects the
 Attention or FFN worker for CUDA or standard Ascend NPU. Explicit worker paths
@@ -161,3 +165,39 @@ prefixes:
 | `AFD_BUILD_GPU_ASYNC_OPS` | `0` | CUDA | Opt-in (`1`) build of the NVSHMEM `_C_gpu_async` extension. See [async GPU extension](../csrc/gpu/README.md). |
 | `AFD_CUDA_ARCHITECTURES` | `90` | CUDA | Semicolon-separated CMake `CUDA_ARCHITECTURES` list when `AFD_BUILD_GPU_ASYNC_OPS=1`. |
 | `MAX_JOBS` | CPU count | Both | Parallel CMake build jobs for PyTorch native extensions (`_C_ascend`, `_C_afd_async_mega`, `_C_gpu_async`). |
+
+## Ascend 950 MegaMoE operator settings
+
+The [DeepGEMM build](../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
+uses the following environment variables. Apply identical runtime settings
+on all eight ranks before creating the buffer. These are independent of
+the vLLM service configuration.
+
+| Variable | Default | Scope |
+| --- | --- | --- |
+| `AFD_MAX_MBT` | `32768` | Build-time token budget across both A slots. Accepts 1 to 131072. Each slot rounds half the budget up to a power of two, with a minimum of 4096 rows. Rebuild after changing the budget. |
+| `AFD_DG_MERGE_LIMIT` | `4` | CP1 can claim 1 to 8 ready slots for the same layer. Set 1 to disable merging. CP2 and CP4 use fixed groups. |
+| `AFD_DG_SOURCE_ORDER` | `interleaved` | Read routed rows in interleaved or `contiguous` order. |
+| `AFD_DG_DISPATCH_TRANSPORT` | `urma` | Read attention inputs with URMA READ or `mte`. |
+| `AFD_DG_COMBINE_TRANSPORT` | `urma` | Return directly to the originating A rank using URMA WRITE or `mte`. |
+| `AFD_DG_ROOTINFO` | `/etc/hccl_rootinfo.json` | Node inventory for explicit URMA plane selection. All ranks must see the same endpoint sets. |
+| `AFD_DG_DISPATCH_MESH_AIVS`, `AFD_DG_DISPATCH_P1_AIVS` | `10`, `6` for URMA | Assign Dispatch AIV1 cores to Mesh and switched P1. The remaining 16 use switched P2. |
+| `AFD_DG_COMBINE_MESH_AIVS`, `AFD_DG_COMBINE_P1_AIVS` | `10`, `6` for URMA | Assign the same 32 cores independently for Combine. |
+| `AFD_DG_SEND_BUCKET` | `1` | Bucket routes by expert for each A slot with at least 5120 input rows. The compiled slot must fit 20-bit route indices and 256 KiB of metadata per AIV. Reduce `AFD_MAX_MBT` at build time or set this flag to `0` for larger layouts. |
+| `AFD_DG_EARLY_REDUCE` | `1` | Reduce completed expert contributions on A while the shared expert runs. |
+| `AFD_DG_FFN_PROFILE` | `0` | Set 1 for FFN diagnostics and supply a 32-word int64 profile tensor per launch. |
+
+For each URMA direction, setting either AIV count replaces both defaults.
+An omitted count becomes zero. The sum must be at most 32. For three-way
+routing each card needs disjoint two-port P1 and six-port P2 EIDs in the
+layer-1 inventory. Before registering memory, every rank checks its local HCCL graph for
+the required UB_MEM and CTP links. All ranks must accept the configuration
+and link selection. They also verify the resulting mappings before exchanging
+URMA ports. P2, each Mesh pairing round and P1 exchange a zero port on
+local registration failure. All ranks confirm channel setup before entering
+the next round. Offline compilation only needs the settings.
+
+MTE Dispatch uses the original single mapping by default. Setting
+`AFD_DG_DISPATCH_MESH_AIVS` to 0 through 32 requests paired UB_MEM mappings
+for direct and switched links. Use a fresh communicator to switch mapping policies.
+MTE Combine uses the original mapping. Leave P1 counts unset for MTE.

@@ -80,6 +80,17 @@ class BuildNativeOps(build_ext):
             )
         return super().run()
 
+    def copy_extensions_to_source(self) -> None:
+        super().copy_extensions_to_source()
+        # Editable/in-place installs load the extension from the source package.
+        # Keep the exact device headers used by its host-side layout beside it.
+        if any(ext.name == "afd_plugin._C_afd_async_mega" for ext in self.extensions):
+            src = Path(self.build_lib) / "afd_plugin" / "_mega_jit"
+            dst = ROOT / "afd_plugin" / "_mega_jit"
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst)
+
     def build_extension(self, ext: Extension) -> None:
         if not isinstance(ext, CMakeExtension):
             return super().build_extension(ext)
@@ -120,6 +131,10 @@ class BuildNativeOps(build_ext):
                     f"-DAFD_SOC_VERSION={os.environ.get('SOC_VERSION', '910c')}",
                 ]
             )
+        if ext.name == "afd_plugin._C_ascend" and any(
+            item.name == "afd_plugin._C_afd_async_mega" for item in self.extensions
+        ):
+            cmake_args.append(f"-DAFD_MAX_MBT={os.environ.get('AFD_MAX_MBT', '32768')}")
         if os.environ.get("ASCEND_HOME_PATH"):
             cmake_args.append(f"-DASCEND_HOME_PATH={os.environ['ASCEND_HOME_PATH']}")
         if os.environ.get("TORCH_NPU_PATH"):

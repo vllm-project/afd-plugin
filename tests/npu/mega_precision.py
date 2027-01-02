@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
-# SPDX-FileCopyrightText: Copyright contributors to the AFD plugin project
 # Description: Qualify the three bundled Mega operators against a CPU reference.
 # Create: 2026-12-01
 # Note: Launch with torchrun -m tests.npu.mega_precision on A5.

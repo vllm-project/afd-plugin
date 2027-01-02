@@ -6,7 +6,9 @@ MoE and Gemma 4 MoE (CUDA text-only), GLM-5.3 (CUDA), DeepSeek-V4-Flash
 builders. CI selects 15 node IDs across ready/merge (7) and weekly (8) gates,
 while the DSV4.1 watch is a manual/periodic gate.
 
-A5 `CAMAsyncMegaAFDConnector` device qualification has a separate entry at
+The eight A5 `CAMAsyncMegaAFDConnector` cases require the legacy CANN
+runtime at `b5454a3a`. The [standalone DG operators](../../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
+have no framework E2E entry yet. The legacy suite has an entry at
 `models/deepseek_v4_flash/test_mega_npu.py` and definitions in `mega_cases.py`.
 See [Mega qualification](../../docs/npu/MEGA_QUALIFICATION.md) for its eight-cell
 TP/DBO/FlashComm1 matrix, accuracy checks and reserved-card launch commands.

@@ -361,7 +361,13 @@ variables, or the default toolkit path identifies an Ascend environment.
 `AFD_SKIP_ACLNN_BUILD=1` skips the preceding ACLNN vendor build when the
 artifacts already exist.
 
-The build performs the CANN vendor build under `csrc/npu`, builds the PyTorch
+On Ascend 950, the [DeepGEMM target](../../../csrc/npu/README.md#ascend-950-asynchronous-megamoe)
+builds `_C_afd_async_mega` alongside `_C_ascend`. The former has a separate
+C++20 compilation unit and a packaged device include tree. It uses the same
+generated capacity header for allocation and JIT specialization. The 4A4F
+URMA path stores activations and results on the originating A rank.
+
+The ACLNN build performs the CANN vendor build under `csrc/npu`, builds the PyTorch
 CMake extension, and packages `_cann_ops_custom`. Loading remains lazy:
 `ensure_cam_p2p_ops_available()` updates the vendor/library environment, imports
 `afd_plugin._C_ascend`, and verifies `torch.ops.afd_ascend.a2e/e2a` only when
@@ -378,11 +384,9 @@ target topology.
 For Async CAM `HCCL_BUFFSIZE` and `hccl_buffer_size` window alignment, see
 [communication window configuration](../npu/cam_async_routed_ops.md#communication-window-configuration).
 
-`CAMAsyncMegaAFDConnector` loads the Ascend 950 extension and AFD OPP
-together. The [Mega build](../../../csrc/npu/README.md) resolves the MC2
-and quantization headers inside the selected SDK, including the split
-header directories in CANN 9.3. Rebuild both components when changing the
-device-side window protocol.
+The original single-window `CAMAsyncMegaAFDConnector` at `b5454a3a` used
+the A5 CANN vendor package. The new extension exposes the DeepGEMM operator
+API only. Connector integration is pending.
 
 ### NPU profiling
 
