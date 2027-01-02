@@ -44,6 +44,7 @@ NPU_ASYNC_IDS = (
     config.DSV4_ASYNC_CAM_MEGA_SCENARIO,
 )
 NPU_SYNC_IDS = config.DSV4_SYNC_CAMP2P_SCENARIOS
+MXFP8_DECODE_ANSWER_REPETITIONS = 4
 GSM8K_SAMPLES = 7
 GSM8K_THRESHOLD = 0.27
 DBO_CONCURRENCY = 12
@@ -196,6 +197,21 @@ def _npu_case(case_id: str, environment: CaseEnvironment) -> Case:
         checks = (PullMegaCheck(),)
     elif graph:
         checks = (Mrv2Check(("attention", "ffn"), graph=True),)
+    task = CompletionTask(check_answer=True if shape is None else shape.check_answer)
+    phases = [Phase("evaluation", task, checks)]
+    if case_id == config.DSV4_SYNC_CAMP2P_MXFP8_A5_SCENARIO:
+        # A short sum can be decided at prefill. Change the operands on the
+        # same workers and check answer tokens produced during decode replay.
+        phases.append(
+            Phase(
+                "mxfp8-decode",
+                CompletionTask(
+                    first_request_index=task.num_requests,
+                    answer_repetitions=MXFP8_DECODE_ANSWER_REPETITIONS,
+                ),
+                checks,
+            )
+        )
     compilation = None if shape is None else config.sync_compilation_config(shape)
     return Case(
         id=case_id,
@@ -253,15 +269,7 @@ def _npu_case(case_id: str, environment: CaseEnvironment) -> Case:
             max_num_batched_tokens=max_num_batched_tokens,
         ),
         common_vllm_args=tuple(args.common_vllm_arg),
-        phases=(
-            Phase(
-                "evaluation",
-                CompletionTask(
-                    check_answer=True if shape is None else shape.check_answer
-                ),
-                checks,
-            ),
-        ),
+        phases=tuple(phases),
     )
 
 

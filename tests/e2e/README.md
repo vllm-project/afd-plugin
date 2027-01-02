@@ -387,9 +387,15 @@ on A3). Device order is role-defining (Attention dies first, then FFN).
   incorrect answers with DBO off. All ten answers matched in the recorded
   950DT run, but the smoke criteria remain unchanged. A3 `8a8f` answer
   correctness is unverified.
-- **MXFP8 acceptance (`mxfp8-4a4f`)**: enables answer checking; requires an A5
-  host, FP8-activation checkpoint, and an `a2e` operator built with `x_scale`
-  and `quant_mode`.
+- **MXFP8 acceptance (`mxfp8-4a4f`)** requires an A5 host, a checkpoint with
+  FP8 expert activations and the bundled `a2e` built with `x_scale` and
+  `quant_mode`. Keep the gate on Attention and `quant_mode=4` on both roles.
+  The pytest case runs two batches of ten concurrent requests on one deployment.
+  The first checks exact sums. The second changes the operands and requires
+  each new sum four times, separated by single spaces, to check generated
+  tokens beyond the first. Both batches require live graph replay on all four
+  Attention and four FFN ranks. Retain `run.json`, both role logs, and the
+  `completions.json` and `mrv2.json` files in `evaluation/` and `mxfp8-decode/`.
 
 ```bash
 export AFD_E2E_BACKEND=npu

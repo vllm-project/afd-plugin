@@ -339,8 +339,12 @@ activations and Hash-layer token IDs without a CAM vendor package. These
 profiles check ten concurrent, nonempty, finished responses and service
 liveness. Earlier A5 failures with DBO disabled are recorded in the
 [profile limits](../../../tests/e2e/README.md#dsv4-flash-sync-camp2p-concurrent-requests-local-4-8-or-16-npus).
-These profiles do not gate answer correctness. The eight-device MXFP8
-4A4F profile and the async concurrent completion tests check exact answers.
+These profiles do not gate answer correctness. The async concurrent completion
+tests and the eight-device MXFP8 4A4F profile check exact answers. The latter
+keeps Attention-side routing and mode 4 active across two request batches on
+the same workers. The second batch changes the operands and requires repeated
+sums to exercise decode. Each phase requires its own graph replay evidence on
+all Attention and FFN ranks.
 
 The [four-card 950DT selection](../../../tests/e2e/README.md#four-card-ascend-950dt)
 adds local coverage beyond the four-case NPU gate. It runs seven V2-Lite
