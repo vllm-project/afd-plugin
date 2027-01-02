@@ -148,7 +148,7 @@ contract once:
 | Hook | Purpose |
 | --- | --- |
 | `compute_ffn_output(hidden_states, layer_idx, **ffn_inputs)` | Run one layer's FFN stage on the Ascend FFN role. `ffn_inputs` carries transport-specific tensors (`topk_ids`/`topk_weights` on Attention-side routing, plus `activation_scale` for MXFP8 payloads); the mixin passes them through unchanged and each layer validates its own payload. |
-| `get_experts_layer_indices()` | List the MoE layers. Every inner model overrides it; Gemma 4 keeps vLLM's inner model and overrides it on the CausalLM. |
+| `get_experts_layer_indices()` | List the MoE layers. Every AFD inner model overrides it; an adapter that keeps vLLM's inner model overrides it on the CausalLM. |
 | `get_routed_experts(layer_idx)` | Return one layer's vLLM `RoutedExperts` module, read by the CUDA FFN runner. Only the models that runner loads define it: the experts-only shells and CUDA DeepSeek V4. |
 
 `AFDCausalLMHooks` also declares `afd_requires_input_ids = False` and
@@ -171,7 +171,7 @@ hook implementations and router payload.
 | DeepSeek V4 Ascend Hash-id boundary | [`npu/deepseek_v4.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v4.py), [`ffn/npu/remote.py`](../../../afd_plugin/model_executor/ffn/npu/remote.py) | [`test_deepseek_v4_hash_ids.py`](../../../tests/unit/model_executor/test_deepseek_v4_hash_ids.py), [NPU model role tests](../../../tests/unit/model_executor/models/npu/test_deepseek_v4.py), ids-mode cases in [`test_camp2p_token_ids.py`](../../../tests/unit/connectors/test_camp2p_token_ids.py) |
 | DeepSeek V4.1 Ascend framework adapter | [`npu/deepseek_v41/model.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41/model.py), [`npu/deepseek_v41/mega_moe.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41/mega_moe.py), [`npu/deepseek_v41/state.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41/state.py), [`npu/deepseek_v41/ubatch.py`](../../../afd_plugin/model_executor/models/npu/deepseek_v41/ubatch.py) | [`test_model.py`](../../../tests/unit/model_executor/models/npu/deepseek_v41/test_model.py), [`test_mega_moe.py`](../../../tests/unit/model_executor/models/npu/deepseek_v41/test_mega_moe.py), [`test_state.py`](../../../tests/unit/model_executor/models/npu/deepseek_v41/test_state.py), [`test_ubatch.py`](../../../tests/unit/model_executor/models/npu/deepseek_v41/test_ubatch.py); host tests for role-specific weights, replay, and microbatch execution |
 | DeepSeek V4.1 CUDA DeepEP M2N adapter | [`deepseek_v41.py`](../../../afd_plugin/model_executor/models/deepseek_v41.py) | [`test_deepseek_v41.py`](../../../tests/unit/model_executor/models/test_deepseek_v41.py) |
-| Qwen3 MoE role-aware model and weight loading | [`qwen3_moe.py`](../../../afd_plugin/model_executor/models/qwen3_moe.py) | [`test_qwen3_moe_construction.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_construction.py), [`test_qwen3_moe_weight_policy.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_weight_policy.py) |
+| Qwen3 MoE role-aware model and weight loading | [`qwen3_moe.py`](../../../afd_plugin/model_executor/models/qwen3_moe.py) | [`test_qwen3_moe_construction.py`](../../../tests/unit/model_executor/models/test_qwen3_moe_construction.py) |
 | Gemma 4 CUDA role boundary | [`gemma4.py`](../../../afd_plugin/model_executor/models/gemma4.py) | [`test_gemma4.py`](../../../tests/unit/model_executor/models/test_gemma4.py) |
 | CUDA routed-experts kernels | [`ffn/gpu/routed_experts.py`](../../../afd_plugin/model_executor/ffn/gpu/routed_experts.py) | [`test_routed_experts.py`](../../../tests/unit/model_executor/ffn/gpu/test_routed_experts.py), FFN expert output vs fp32 math in [`test_deepep_m2n_gpu.py`](../../../tests/gpu/test_deepep_m2n_gpu.py) |
 | CUDA remote-experts boundary | [`ffn/remote.py`](../../../afd_plugin/model_executor/ffn/remote.py) | [`test_remote.py`](../../../tests/unit/model_executor/ffn/test_remote.py), [`test_deepseek_v2_proxy.py`](../../../tests/unit/model_executor/models/test_deepseek_v2_proxy.py), bit-exact native-kernel parity in [`test_attention_routing.py`](../../../tests/gpu/test_attention_routing.py) |
@@ -530,14 +530,15 @@ per-layer exchange.
 
 ### Qwen3 MoE CUDA boundary
 
-`AFDQwen3MoeModel` runs on Attention only and uses the native
-`decoder_layer_type` injection hook. Its layers are vLLM's own decoder layers,
-built under `use_remote_experts_factory()` as for DeepSeek V4: Attention owns
-gate/top-k and the FFN shell (`AFDQwen3MoeRoutedExperts`) runs the routed
-experts. Every layer must be MoE, without a shared expert. With Attention TP >
-1 the block is sequence-parallel, as in DeepSeek's M2N row: each TP rank sends
-its slice of the tokens, with the padding rows unrouted, and the TP group then
-all-gathers the output. Native weight loading follows role-based filtering.
+Attention keeps vLLM's whole model, constructor and forward:
+`AFDQwen3MoeForCausalLM` runs vLLM's constructor under
+`use_remote_experts_factory()`, so Attention owns gate/top-k and the FFN shell
+(`AFDQwen3MoeRoutedExperts`) runs the routed experts. Every layer must be MoE,
+without a shared expert. With Attention TP > 1 the block is sequence-parallel,
+as in DeepSeek's M2N row: each TP rank sends its slice of the tokens, with the
+padding rows unrouted, and the TP group then all-gathers the output. On
+Attention, the inner model's `hf_to_vllm_mapper` maps the experts' tensors to
+`None`, so vLLM's loader skips them.
 
 The adapter is CUDA-only and rejects speculative decoding and LoRA during
 construction. The GPU validator rejects the `use_sequence_parallel_moe` config

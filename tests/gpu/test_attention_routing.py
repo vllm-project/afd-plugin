@@ -259,15 +259,15 @@ def _check_qwen3_attention_moe_parity(vllm_config: VllmConfig) -> None:
         vllm_config,
     )
     # Equal shapes get equal values, so the gate matches the native one.
-    attention_layer = _built_moe(
+    attention = _built_moe(
         partial(
-            qwen3_adapter.AFDQwen3MoeDecoderLayer,
+            qwen3_adapter.AFDQwen3MoeForCausalLM,
             vllm_config=vllm_config,
-            prefix="model.layers.1",
+            prefix="attention",
         ),
         vllm_config,
     )
-    _assert_matches_native(attention_layer.mlp, native_moe, vllm_config)
+    _assert_matches_native(attention.model.layers[0].mlp, native_moe, vllm_config)
 
 
 def _check_qwen3_5_attention_moe_parity(vllm_config: VllmConfig) -> None:
