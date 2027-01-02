@@ -16,7 +16,10 @@ latency can be read side by side.
 
 A cell whose run failed, was cancelled, or never finished keeps its row and
 every number it did collect; it is marked incomplete in ``summary.md`` and in
-the table's status column.
+the table's status column. That column also shows the current InferenceX verdict:
+a complete cell is ``ok`` only when ``inferencex.py score`` accepted it with the
+settings ``run.env`` holds and the AgentX exports the cell has now. A
+``summary.json`` made from other settings is not used: the row is computed again.
 
 Standard library only, so it runs in any Python 3.9+.
 """
@@ -24,6 +27,7 @@ Standard library only, so it runs in any Python 3.9+.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -34,6 +38,10 @@ from typing import Any
 
 AGENTX_EXPORT = "profile_export_aiperf.json"
 SERVER_EXPORT = "server_metrics_export.json"
+REQUESTS_EXPORT = "profile_export.jsonl"
+# Written by inferencex.py, after the summary.
+SCORE_DIR = "inferencex"
+VALIDATION_FILE = "validation.json"
 # AgentX metric tag -> (summary key prefix, statistics to keep)
 AGENTX_METRICS = {
     "output_token_throughput": ("output_tok_s", ("avg",)),
@@ -221,11 +229,50 @@ def summarize(cell: Path) -> dict[str, Any]:
         metrics["output_tok_s_per_total_gpu"] = metrics["output_tok_s"] / (
             decode_gpus + prefill_gpus
         )
-    if "input_tok_s" in metrics:
+    if "input_tok_s" in metrics and prefill_gpus:
         metrics["input_tok_s_per_prefill_gpu"] = metrics["input_tok_s"] / prefill_gpus
     summary["metrics"] = metrics
     summary["incomplete"] = incomplete_reasons(env, summary)
     return summary
+
+
+def current_summary(cell: Path) -> dict[str, Any]:
+    """The cell's ``summary.json``, or a new summary when there is none or
+    ``run.env`` changed since, or is gone: the per-GPU numbers depend on its GPU
+    counts."""
+    cached = read_json(cell / "summary.json")
+    if cached is None or cached["settings"] != read_env(cell / "run.env"):
+        return summarize(cell)
+    return cached
+
+
+def write_summary(cell: Path, summary: dict[str, Any]) -> None:
+    (cell / "summary.json").write_text(
+        json.dumps(summary, indent=2, default=str) + "\n"
+    )
+    (cell / "summary.md").write_text(cell_markdown(summary))
+
+
+def export_digests(cell: Path) -> dict[str, str]:
+    """The content of the exports behind the cell's numbers and verdict. Unlike a
+    timestamp, it survives copying the cell."""
+    exports = (
+        cell / "agentx" / n for n in (REQUESTS_EXPORT, AGENTX_EXPORT, SERVER_EXPORT)
+    )
+    return {
+        export.name: hashlib.sha256(export.read_bytes()).hexdigest()
+        for export in exports
+        if export.is_file()
+    }
+
+
+def changed_since_scoring(cell: Path, validation: dict[str, Any]) -> str | None:
+    """What the verdict no longer describes, if anything."""
+    if validation.get("settings") != read_env(cell / "run.env"):
+        return "run.env"
+    if validation.get("exports") != export_digests(cell):
+        return "exports"
+    return None
 
 
 def fmt(value: Any, digits: int = 2) -> str:
@@ -280,7 +327,7 @@ def cell_markdown(summary: dict[str, Any]) -> str:
             f"dataset `{env.get('DATASET', '?')}`"
             f" @ `{env.get('DATASET_REVISION', '?')[:12]}`"
         ),
-        f"max context {env.get('MAX_CONTEXT_LENGTH', '?')}",
+        f"max context {env.get('MAX_CONTEXT_LENGTH', '?') or 'uncapped'}",
         (
             f"decode / prefill GPUs {env.get('DECODE_GPUS', '?')}"
             f" / {env.get('PREFILL_GPUS', '?')}"
@@ -312,6 +359,7 @@ TABLE_COLUMNS = [
     "Status",
     "Deployment",
     "Conc.",
+    "Max context",
     "GPUs (P / D)",
     "Out tok/s / decode GPU",
     "Out tok/s / total GPU",
@@ -323,23 +371,37 @@ TABLE_COLUMNS = [
 ]
 
 
-def status_text(summary: dict[str, Any]) -> str:
-    """`ok`, or what keeps the row from being a complete measurement."""
+def status_text(cell: Path, summary: dict[str, Any]) -> str:
+    """`ok`, or what keeps the row from being a complete, valid measurement."""
     reasons = summary.get("incomplete")
     if reasons is None:
         # A summary.json written before the field existed: derive it again.
         reasons = incomplete_reasons(summary["settings"], summary)
-    return f"incomplete ({', '.join(reasons)})" if reasons else "ok"
+    if reasons:
+        return f"incomplete ({', '.join(reasons)})"
+    # Scoring runs after the summary is written, and can be repeated.
+    validation = read_json(cell / SCORE_DIR / VALIDATION_FILE)
+    if validation is None:
+        return "unscored"
+    if changed := changed_since_scoring(cell, validation):
+        return f"unscored ({changed} changed since)"
+    if not validation["valid"]:
+        why = "; ".join(validation["rejected"]) or validation["message"]
+        # The validator's message is free text; keep it inside one table cell.
+        return f"rejected ({' '.join(why.split())})".replace("|", "\\|")
+    return "ok"
 
 
-def table_row(summary: dict[str, Any]) -> list[str]:
+def table_row(cell: Path) -> list[str]:
+    summary = current_summary(cell)
     env, m = summary["settings"], summary["metrics"]
     per_decode, per_total = "output_tok_s_per_decode_gpu", "output_tok_s_per_total_gpu"
     return [
         summary["run_id"],
-        status_text(summary),
+        status_text(cell, summary),
         env.get("DEPLOYMENT", "?"),
         env.get("CONCURRENCY", "?"),
+        env.get("MAX_CONTEXT_LENGTH", "?") or "uncapped",
         f"{env.get('PREFILL_GPUS', '?')} / {env.get('DECODE_GPUS', '?')}",
         fmt(m.get(per_decode, math.nan)),
         fmt(m.get(per_total, math.nan)),
@@ -352,18 +414,11 @@ def table_row(summary: dict[str, Any]) -> list[str]:
 
 
 def table(cells: list[Path]) -> str:
-    summaries = []
-    for cell in cells:
-        path = cell / "summary.json"
-        summaries.append(
-            json.loads(path.read_text()) if path.is_file() else summarize(cell)
-        )
     lines = [
         "| " + " | ".join(TABLE_COLUMNS) + " |",
         "| " + " | ".join(["---"] * len(TABLE_COLUMNS)) + " |",
     ]
-    for s in summaries:
-        lines.append("| " + " | ".join(table_row(s)) + " |")
+    lines += ["| " + " | ".join(table_row(cell)) + " |" for cell in cells]
     return "\n".join(lines) + "\n"
 
 
@@ -386,10 +441,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     for cell in args.cells:
         summary = summarize(cell)
-        (cell / "summary.json").write_text(
-            json.dumps(summary, indent=2, default=str) + "\n"
-        )
-        (cell / "summary.md").write_text(cell_markdown(summary))
+        write_summary(cell, summary)
         sys.stdout.write(cell_markdown(summary))
     return 0
 
